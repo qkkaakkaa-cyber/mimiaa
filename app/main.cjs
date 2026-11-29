@@ -30,6 +30,8 @@ const { validateEndpoint } = require("./lib/domain.cjs");
 const { readBusinessDocument } = require("./lib/documents.cjs");
 const { WeChatTools } = require("./lib/wechat-tools.cjs");
 const { KPOSWorks } = require("./lib/kpos-works.cjs");
+const { WeChatChannelsPage } = require("./lib/wechat-channels-page.cjs");
+const { WeChatChannelsUpload } = require("./lib/wechat-channels-upload.cjs");
 const defaultAIModel = {
   baseUrl: "https://api.moonshot.cn/v1",
   name: "kimi-k3.1-pro",
@@ -49,6 +51,7 @@ let window,
   native,
   wechatTools,
   kposWorks,
+  channelsUpload,
   sessionKey = "",
   sessionKeyBase = "";
 const uiFile = path.join(__dirname, "renderer/index.html");
@@ -224,25 +227,52 @@ function createWindow() {
   });
   window.loadFile(uiFile);
 }
+async function kposStatus() {
+  const status = await kposWorks.status();
+  return { ...status, channels: channelsUpload.status(status.jobs) };
+}
+
+function pollChannelsUpload() {
+  void channelsUpload.poll().catch((error) => console.error("视频号上传队列:", error));
+}
+
 function register() {
-  safeIPC("kpos:status", () => kposWorks.status());
+  safeIPC("kpos:status", kposStatus);
   safeIPC("kpos:connect", async ({ code } = {}) => {
-    const status = await kposWorks.connect(code);
+    await kposWorks.connect(code);
     void kposWorks.poll();
-    return status;
+    return kposStatus();
   });
-  safeIPC("kpos:disconnect", () => kposWorks.disconnect());
+  safeIPC("kpos:disconnect", async () => {
+    await kposWorks.disconnect();
+    return kposStatus();
+  });
   safeIPC("kpos:import", async () => {
     const { canceled, filePaths } = await dialog.showOpenDialog(window, {
       properties: ["openFile"],
       filters: [{ name: "KPOS 作品交接指令", extensions: ["json"] }],
     });
     if (!canceled && filePaths[0]) await kposWorks.importFile(filePaths[0]);
-    return kposWorks.status();
+    return kposStatus();
   });
   safeIPC("kpos:open", async (id) => {
     const error = await shell.openPath(await kposWorks.receivedFolder(id));
     if (error) throw new Error("无法打开作品目录。");
+  });
+  safeIPC("kpos:channels-open", () => channelsUpload.open());
+  safeIPC("kpos:channels-enable", async () => {
+    await channelsUpload.enable();
+    pollChannelsUpload();
+    return kposStatus();
+  });
+  safeIPC("kpos:channels-disable", () => {
+    channelsUpload.disable();
+    return kposStatus();
+  });
+  safeIPC("kpos:channels-queue", async (id) => {
+    await channelsUpload.queueExisting(id);
+    pollChannelsUpload();
+    return kposStatus();
   });
   safeIPC("wechat-tools:load", () => store.data.wechatRecords);
   safeIPC("wechat-tools:settings", (value) =>
@@ -456,6 +486,10 @@ app
     });
     kposWorks = new KPOSWorks({
       directory: path.join(store.dir, "kpos-works"),
+      onReceived: (owner, id) => {
+        channelsUpload.enqueue(owner, id);
+        pollChannelsUpload();
+      },
       credentials: {
         available: () => safeStorage.isEncryptionAvailable(),
         account: () => store.data.kposConnection?.account ?? null,
@@ -476,7 +510,17 @@ app
         },
       },
     });
-    setInterval(() => { if (!systemHolds.size) void kposWorks.poll(); }, 12000).unref();
+    channelsUpload = new WeChatChannelsUpload({
+      store,
+      account: () => store.data.kposConnection?.account?.owner,
+      receivedWork: (id) => kposWorks.receivedWork(id),
+      page: new WeChatChannelsPage({ BrowserWindow, session }),
+      canRun: () => !systemHolds.size,
+    });
+    setInterval(() => {
+      if (!systemHolds.size) void kposWorks.poll();
+      pollChannelsUpload();
+    }, 12000).unref();
     wechatTools = new WeChatTools({
       native,
       store,

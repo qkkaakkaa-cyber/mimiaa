@@ -9,10 +9,11 @@ const BASE = "https://thais.com/kpos-th/api/mobile/v1";
 const UUID_PATTERN = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
 class KPOSWorks {
-  constructor({ directory, credentials, fetcher = fetch }) {
+  constructor({ directory, credentials, fetcher = fetch, onReceived }) {
     this.directory = directory;
     this.credentials = credentials;
     this.fetcher = fetcher;
+    this.onReceived = onReceived;
     this.running = false;
     this.error = "";
   }
@@ -110,6 +111,7 @@ class KPOSWorks {
     });
     try {
       await this.saveWork(job, route, { lease: job.lease });
+      this.onReceived?.(this.credentials.account().owner, job.id);
     } catch (error) {
       await uploadState("failed", error.message).catch(() => {});
       throw error;
@@ -149,6 +151,7 @@ class KPOSWorks {
       const id = [revision.slice(0, 8), revision.slice(8, 12), revision.slice(12, 16),
         revision.slice(16, 20), revision.slice(20, 32)].join("-");
       const result = await this.saveWork({ id, work_id: work, title: saved.title, video_bytes: saved.video_bytes }, route, { etag });
+      this.onReceived?.(this.credentials.account().owner, id);
       this.error = "";
       return result;
     } finally {
@@ -205,6 +208,18 @@ class KPOSWorks {
     const folder = this.jobDirectory(id);
     await fs.access(path.join(folder, "work.json"));
     return folder;
+  }
+
+  async receivedWork(id) {
+    const folder = this.jobDirectory(id);
+    if (!(await fs.lstat(folder)).isDirectory()) throw new Error("作品目录无效。");
+    const { title, video } = JSON.parse(await fs.readFile(path.join(folder, "work.json"), "utf8"));
+    if (typeof title !== "string" || !title.trim() || video !== "video.mp4")
+      throw new Error("已接收的作品资料无效。");
+    const videoPath = path.join(folder, video);
+    const file = await fs.lstat(videoPath);
+    if (!file.isFile() || file.size < 1) throw new Error("找不到完整的本机成片。");
+    return { title, videoPath };
   }
 }
 

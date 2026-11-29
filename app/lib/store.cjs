@@ -51,6 +51,7 @@ class Store {
       encryptedKey,
       encryptedKeyBase,
       kposConnection,
+      wechatChannelsUploads,
       ledger,
       memories,
       awayGreetings,

@@ -260,20 +260,42 @@
     );
   }
   function kposWorksPanel() {
-    const { account, jobs, error } = kpos;
+    const { account, jobs, error, channels } = kpos;
     const connection = account
       ? `<p>${esc(account.name || "泰国 KPOS")}</p>
          <div class="control-row"><button class="e-button e-small" data-action="kpos-import">导入交接指令</button>
          <button class="e-button e-small" data-action="kpos-disconnect">断开连接</button></div>`
       : `<label class="e-field">泰国 KPOS 工号<input id="kpos-code" type="password" autocomplete="off"></label>
          <button class="e-button e-primary e-small" data-action="kpos-connect">连接</button>`;
-    const drafts = jobs.map((job) => `<article class="social-row">
-      <div><strong>${esc(job.title)}</strong><small>${esc("素材已接收")}</small></div>
-      <button class="e-button e-small" data-kpos-work="${esc(job.id)}">打开素材</button>
-    </article>`).join("");
-    return `<section class="e-section">
+    const labels = {
+      received: "素材已接收",
+      queued: "等待上传",
+      uploading: "视频号上传中",
+      saved: "已保存到视频号草稿箱",
+      review: "请核对视频号草稿",
+      failed: "素材读取失败",
+    };
+    const drafts = jobs.map((job) => {
+      const { state, note } = channels?.jobs[job.id] || { state: "received" };
+      const canQueue = channels?.enabled && ["received", "failed", "review"].includes(state);
+      return `<article class="social-row">
+        <div><strong>${esc(job.title)}</strong><small>${esc(labels[state])}${note ? ` · ${esc(note)}` : ""}</small></div>
+        <div class="control-row">
+          ${canQueue ? `<button class="e-button e-small" data-channels-queue="${esc(job.id)}" data-upload-state="${state}">${state === "received" ? "上传到视频号" : "重新排队"}</button>` : ""}
+          <button class="e-button e-small" data-kpos-work="${esc(job.id)}">打开素材</button>
+        </div>
+      </article>`;
+    }).join("");
+    return `<section class="e-section" id="kpos-works">
       <div class="e-sectionhead"><h2>KPOS 泰国作品</h2><button class="e-button e-small" data-action="kpos-refresh">刷新</button></div>
       ${connection}${error ? `<p role="status">${esc(error)}</p>` : ""}
+      ${channels ? `<div class="e-sectionhead"><h3>视频号自动上传</h3>
+        <span class="e-tag ${channels.enabled && !channels.error ? "e-green" : ""}">${channels.error ? "需处理" : channels.enabled ? "已启用" : "已关闭"}</span></div>
+        <p class="help-inline">${channels.name ? esc(channels.name) + " · " : ""}作品会上传并保存到视频号草稿箱。</p>
+        ${channels.error ? `<p role="status">${esc(channels.error)}</p>` : ""}
+        <div class="control-row"><button class="e-button e-small" data-action="kpos-channels-open">打开视频号助手</button>
+          <button class="e-button e-small" data-action="kpos-channels-enable">${channels.enabled ? "确认账号并继续" : "确认账号并启用"}</button>
+          ${channels.enabled ? '<button class="e-button e-small" data-action="kpos-channels-disable">暂停自动上传</button>' : ""}</div>` : ""}
       ${account && kpos.receiving ? "<p>正在接收作品…</p>" : ""}${drafts}
     </section>`;
   }
@@ -486,6 +508,19 @@
     )
       permissionRefresh().catch(() => {});
   }, 3000);
+  setInterval(async () => {
+    if (page !== "wechatTools" || pending || !kpos.account || document.hidden) return;
+    try {
+      const status = await api.kposStatus();
+      const panel = $("#kpos-works");
+      if (page !== "wechatTools" || pending || !panel ||
+          panel.contains(document.activeElement) || JSON.stringify(status) === JSON.stringify(kpos)) return;
+      kpos = status;
+      panel.outerHTML = kposWorksPanel();
+    } catch {
+      // Manual refresh can report the error without repeated notifications.
+    }
+  }, 2500);
   async function saveModel({ required = false } = {}) {
     const entered = $("#model-key").value.trim();
     if (!entered) {
@@ -589,6 +624,15 @@
       });
       return;
     }
+    if (b.dataset.channelsQueue) {
+      if (b.dataset.uploadState === "review" &&
+          !confirm("请先核对视频号草稿箱。确定这条作品需要重新上传吗？")) return;
+      action(async () => {
+        kpos = await api.kposChannelsQueue(b.dataset.channelsQueue);
+        render();
+      });
+      return;
+    }
     const type = b.dataset.action;
     if (type === "kpos-connect") action(async () => {
       kpos = await api.kposConnect({ code: $("#kpos-code").value });
@@ -597,6 +641,15 @@
     if (type === "kpos-import") action(async () => { kpos = await api.kposImport(); render(); });
     if (type === "kpos-disconnect") action(async () => { kpos = await api.kposDisconnect(); render(); });
     if (type === "kpos-refresh") action(async () => { kpos = await api.kposStatus(); render(); });
+    if (type === "kpos-channels-open") action(() => api.kposChannelsOpen());
+    if (type === "kpos-channels-enable") action(async () => {
+      kpos = await api.kposChannelsEnable();
+      render();
+    });
+    if (type === "kpos-channels-disable") action(async () => {
+      kpos = await api.kposChannelsDisable();
+      render();
+    });
     if (type === "wechat-tools-save")
       action(async () => {
         workspace = await api.wechatToolsSettings({
