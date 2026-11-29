@@ -1,0 +1,211 @@
+const fs = require("node:fs/promises");
+const { createWriteStream } = require("node:fs");
+const path = require("node:path");
+const { createHash } = require("node:crypto");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+
+const BASE = "https://thais.com/kpos-th/api/mobile/v1";
+const UUID_PATTERN = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+
+class KPOSWorks {
+  constructor({ directory, credentials, fetcher = fetch }) {
+    this.directory = directory;
+    this.credentials = credentials;
+    this.fetcher = fetcher;
+    this.running = false;
+    this.error = "";
+  }
+
+  async request(route, { token = this.credentials.get(), body, lease, asset = false, method } = {}) {
+    const headers = { Accept: asset ? "*/*" : "application/json" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (lease) headers["X-Weixiang-Lease"] = lease;
+    const response = await this.fetcher(BASE + route, {
+      method: method || (body === undefined ? "GET" : "POST"),
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(asset ? 8 * 60 * 1000 : 15 * 1000),
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw Object.assign(new Error(error.error || "泰国 KPOS 暂时无法连接"), { status: response.status });
+    }
+    return asset ? response : response.json();
+  }
+
+  async connect(code) {
+    if (this.running || this.credentials.account()) throw new Error("请先断开当前 KPOS 连接");
+    if (!this.credentials.available()) throw new Error("请先解锁本机钥匙串");
+    const employee = String(code || "").trim();
+    if (!/^(?:MK-)?\d{7}$/i.test(employee)) throw new Error("请输入泰国 KPOS 的工号");
+    const result = await this.request("/login", { token: "", body: { employee_id: employee } });
+    if (result.user?.workspace !== "th" || !result.token) throw new Error("请连接泰国 KPOS 账号");
+    this.credentials.save(result.token, result.user.employee_id, result.user.name);
+    this.error = "";
+    return this.status();
+  }
+
+  async disconnect() {
+    if (this.running) throw new Error("正接收作品，请等本次交接结束");
+    if (this.credentials.get()) await this.request("/logout", { body: {} }).catch(() => {});
+    this.credentials.clear();
+    this.error = "";
+    return this.status();
+  }
+
+  async status() {
+    const account = this.credentials.account();
+    if (!account) return { account: null, jobs: [], error: this.error };
+    const ownerDirectory = this.accountDirectory();
+    const ids = await fs.readdir(ownerDirectory).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const jobs = [];
+    for (const id of ids.filter((name) => UUID_PATTERN.test(name))) {
+      try {
+        const job = JSON.parse(await fs.readFile(path.join(ownerDirectory, id, "work.json"), "utf8"));
+        jobs.push({ id, title: job.title, date: job.date });
+      } catch { /* An incomplete local copy is not a draft. */ }
+    }
+    jobs.sort((a, b) => b.date.localeCompare(a.date));
+    return { account, jobs: jobs.slice(0, 30), error: this.error, receiving: this.running };
+  }
+
+  accountDirectory() {
+    const account = this.credentials.account();
+    if (!account) throw new Error("请先连接泰国 KPOS");
+    const space = createHash("sha256").update(account.owner).digest("hex");
+    return path.join(this.directory, space);
+  }
+
+  jobDirectory(id) {
+    if (!UUID_PATTERN.test(id || "")) throw new Error("作品编号无效");
+    return path.join(this.accountDirectory(), id);
+  }
+
+  async poll() {
+    if (!this.credentials.account() || this.running) return;
+    this.running = true;
+    try {
+      const { job } = await this.request("/weixiang/jobs/claim", { body: {} });
+      this.error = "";
+      if (!job) return;
+      await this.receive(job);
+    } catch (error) {
+      this.error = error.status === 401 ? "KPOS 登录已失效，请重新连接。" : error.message;
+    } finally {
+      this.running = false;
+    }
+  }
+
+  async receive(job) {
+    const route = `/weixiang/jobs/${job.id}/video`;
+    if (job.video_path !== route) throw new Error("作品下载指令无效。");
+    const uploadState = (state, note = "") => this.request(`/weixiang/jobs/${job.id}/result`, {
+      lease: job.lease, body: { state, note },
+    });
+    try {
+      await this.saveWork(job, route, { lease: job.lease });
+    } catch (error) {
+      await uploadState("failed", error.message).catch(() => {});
+      throw error;
+    }
+    await uploadState("received");
+  }
+
+  async importFile(file) {
+    const input = await fs.stat(file);
+    if (!input.isFile() || input.size > 16 * 1024) throw new Error("请选择有效的 KPOS 交接指令。");
+    let instruction;
+    try {
+      instruction = JSON.parse(await fs.readFile(file, "utf8"));
+    } catch {
+      throw new Error("交接指令不是有效的 JSON。");
+    }
+    return this.importWork(instruction);
+  }
+
+  async importWork(instruction) {
+    if (this.running) throw new Error("正接收另一条作品，请稍后重试。");
+    const work = instruction?.work_id;
+    if (typeof work !== "string" || !UUID_PATTERN.test(work)) throw new Error("交接指令缺少有效的作品编号。");
+    const route = `/works/${work}/video`;
+    if (instruction.video_url !== BASE + route) throw new Error("交接指令必须指向泰国 KPOS 的这条作品。");
+    this.accountDirectory();
+    this.running = true;
+    try {
+      const saved = await this.request(`/works/${work}`);
+      if (saved.id !== work || !saved.can_share) throw new Error("当前 KPOS 账号无法导出这条作品。");
+      const meta = await this.request(route, { method: "HEAD", asset: true });
+      const etag = meta.headers.get("ETag");
+      if (!etag || Number(meta.headers.get("Content-Length")) !== saved.video_bytes) {
+        throw new Error("作品版本刚更新，请重新读取交接指令。");
+      }
+      const revision = createHash("sha256").update(JSON.stringify([work, saved.title, etag])).digest("hex");
+      const id = [revision.slice(0, 8), revision.slice(8, 12), revision.slice(12, 16),
+        revision.slice(16, 20), revision.slice(20, 32)].join("-");
+      const result = await this.saveWork({ id, work_id: work, title: saved.title, video_bytes: saved.video_bytes }, route, { etag });
+      this.error = "";
+      return result;
+    } finally {
+      this.running = false;
+    }
+  }
+
+  async saveWork(job, route, { lease, etag } = {}) {
+    if (!UUID_PATTERN.test(job.work_id || "") || typeof job.title !== "string" || !job.title.trim() ||
+        !Number.isSafeInteger(job.video_bytes) || job.video_bytes < 1) {
+      throw new Error("作品标题或视频大小无效。");
+    }
+    const folder = this.jobDirectory(job.id);
+    const result = { work_id: job.work_id, title: job.title, video_path: path.join(folder, "video.mp4") };
+    const complete = await fs.stat(path.join(folder, "work.json")).catch(() => null);
+    if (complete) return result;
+
+    await fs.mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
+    const scratch = await fs.mkdtemp(path.join(path.dirname(folder), ".import-"));
+    try {
+      await this.getVideo(route, job.video_bytes, path.join(scratch, "video.mp4"), { lease, etag });
+      await fs.writeFile(path.join(scratch, "title.txt"), job.title, { mode: 0o600 });
+      await fs.writeFile(path.join(scratch, "work.json"), JSON.stringify({
+        work_id: job.work_id, title: job.title, video: "video.mp4", date: new Date().toISOString(),
+      }), { mode: 0o600 });
+      await fs.rename(scratch, folder);
+      return result;
+    } finally {
+      await fs.rm(scratch, { force: true, recursive: true });
+    }
+  }
+
+  async getVideo(route, size, file, { lease, etag }) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await this.request(route, { lease, asset: true });
+        if (!response.body || response.headers.get("Content-Type") !== "video/mp4" ||
+            Number(response.headers.get("Content-Length")) !== size ||
+            etag && response.headers.get("ETag") !== etag) {
+          await response.body?.cancel();
+          throw Object.assign(new Error("收到的素材与保存作品版本不一致。"), { status: 409 });
+        }
+        await pipeline(Readable.fromWeb(response.body), createWriteStream(file, { flags: "wx", mode: 0o600 }));
+        if ((await fs.stat(file)).size !== size) throw new Error("视频下载中断。");
+        return;
+      } catch (error) {
+        await fs.rm(file, { force: true });
+        if (attempt || error.status && error.status < 500) throw error;
+      }
+    }
+  }
+
+  async receivedFolder(id) {
+    const folder = this.jobDirectory(id);
+    await fs.access(path.join(folder, "work.json"));
+    return folder;
+  }
+}
+
+module.exports = { KPOSWorks };

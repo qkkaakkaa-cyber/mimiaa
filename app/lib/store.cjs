@@ -50,6 +50,7 @@ class Store {
     const {
       encryptedKey,
       encryptedKeyBase,
+      kposConnection,
       ledger,
       memories,
       awayGreetings,

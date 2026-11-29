@@ -5,6 +5,11 @@ const invoke = async (name, value) => {
   return response.data;
 };
 contextBridge.exposeInMainWorld("huixiang", {
+  kposStatus: () => invoke("kpos:status"),
+  kposConnect: (value) => invoke("kpos:connect", value),
+  kposImport: () => invoke("kpos:import"),
+  kposDisconnect: () => invoke("kpos:disconnect"),
+  kposOpen: (id) => invoke("kpos:open", id),
   wechatToolsLoad: () => invoke("wechat-tools:load"),
   wechatToolsSettings: (value) => invoke("wechat-tools:settings", value),
   wechatProfile: () => invoke("wechat-tools:profile"),

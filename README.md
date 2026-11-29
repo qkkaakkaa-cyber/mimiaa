@@ -54,6 +54,26 @@ macOS 上的独立侧边助手。聊天继续在原生微信里，微响提供�
 
 工作数据位于系统应用数据目录 `workspace/workspace.json`。关闭会话记忆不删除此前数据。不要把这个目录提交到代码仓库。
 
+## 泰国 KPOS 作品交接
+
+在「微信工具 → KPOS 泰国作品」连接同一泰国 KPOS 工号。KPOS「作品 → 微响」会把当前成片排入这个工号的队列。桌面端从服务器领取并下载，写出 `video.mp4`、`title.txt` 和供现有工作流读取的 `work.json`。使用「打开素材」可定位已接收的目录。
+
+已有电脑工作流也可用同一 KPOS 登录凭证直接领取。所有路径相对于 `https://thais.com/kpos-th/api/mobile/v1`：
+
+1. `POST /weixiang/jobs/claim`，JSON 正文为 `{}`。读取返回的 `job.title`、`job.video_path`、`job.video_bytes`、`job.id` 和 `job.lease`。没有新任务时 `job` 为 `null`。
+2. 以同一 KPOS 登录凭证请求 `GET job.video_path`，另带请求头 `X-Weixiang-Lease: <job.lease>`。校验文件大小等于 `job.video_bytes`，把标题原样交给工作流。
+3. 文件落盘后带同样的请求头调用 `POST /weixiang/jobs/{job.id}/result`，正文为 `{"state":"received"}`。此回执只表示桌面已收到视频，微信端的上传或发表由现有工作流处理。
+
+同一条作品只能由一个接收端领取。使用现有电脑工作流直接领取时，选择一个接收端运行。
+
+桌面端也可以导入之前生成的单条交接 JSON，其中包含 `work_id` 和泰国 KPOS 的 `video_url`。在现有工作流中直接运行：
+
+```sh
+node scripts/receive-kpos-work.mjs /path/to/instruction.json /path/to/inbox
+```
+
+使用工作流已配置的 `KPOS_TOKEN`，也可使用 `KPOS_EMPLOYEE_ID` 建立一次临时登录。程序从服务器核对已保存的标题和成片版本，下载完成后输出包含 `title` 和绝对 `video_path` 的一行 JSON，供后续微信步骤使用。
+
 ## 限制
 
 当前是 Apple Silicon macOS 本机预览版，采用本机专用的固定签名证书，签名私钥独立保存在本机构建密钥库。更新保留应用路径和证书身份；首次迁移仍需系统设置认可当前应用。未做 Apple 公证。基于微信当前版本的辅助功能标识和本地 OCR，真实私聊已验证 AI 多轮接话、实际发送和读回计数；群聊尚未完成实际连续收发验收。

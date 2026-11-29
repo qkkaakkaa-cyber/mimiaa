@@ -74,6 +74,7 @@
     lastFocus = null,
     practiceMessages = [],
     socialRecords = { profiles: [], drafts: [], moments: [] },
+    kpos = { account: null, jobs: [], error: "" },
     momentText = "",
     profileCategory = "全部";
   const titles = {
@@ -258,6 +259,24 @@
       `<div class="e-pagebody"><section class="e-section conversation-reports"><div class="e-sectionhead"><h2>对话核心 · 最近14天</h2><button class="e-button e-small" data-action="refresh-logs">${icon("refresh")}刷新</button></div><button class="e-button e-small" data-action="summarize-current">选择聊天并总结</button><p class="help-inline">在微响选联系人，自动切到微信读取本轮对话。</p>${reports.length ? reports.map((r) => `<article class="conversation-report"><div class="e-sectionhead"><strong>${esc(r.title)}</strong><span class="e-tag ${r.ownerTodo.length ? "e-warm" : ""}">${r.finished ? "已结束" : r.idle ? "本轮小结" : "进行中"}</span></div><time>${new Date(r.updatedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</time><p class="report-core">${esc(r.core)}</p>${r.assistantName ? `<small>接待助手 · ${esc(r.assistantName)}</small>` : ""}<dl>${details("对方想要", r.intent)}${details("下一步", r.nextSteps.join("；") || "暂无明确下一步")}${details("需要你处理", r.ownerTodo.join("；") || "暂无待办")}</dl></article>`).join("") : '<div class="e-empty">AI 接待后，会在这里逐人提取对话核心。纯闲聊也会注明主题，不凭空生成待办。</div>'}</section><details class="e-section"><summary>运行记录</summary>${workspace.events.length ? workspace.events.map((e) => `<div class="log-row"><time datetime="${esc(e.time)}">${new Date(e.time).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</time><span class="e-tag ${e.type === "warning" ? "e-warm" : ""}">${{ start: "开始", sent: "已发送", warning: "需检查", handoff: "待处理", draft: "草稿" }[e.type] || "记录"}</span><span>${esc(e.message)}</span></div>`).join("") : '<div class="e-empty">暂无运行记录。</div>'}</details></div>`
     );
   }
+  function kposWorksPanel() {
+    const { account, jobs, error } = kpos;
+    const connection = account
+      ? `<p>${esc(account.name || "泰国 KPOS")}</p>
+         <div class="control-row"><button class="e-button e-small" data-action="kpos-import">导入交接指令</button>
+         <button class="e-button e-small" data-action="kpos-disconnect">断开连接</button></div>`
+      : `<label class="e-field">泰国 KPOS 工号<input id="kpos-code" type="password" autocomplete="off"></label>
+         <button class="e-button e-primary e-small" data-action="kpos-connect">连接</button>`;
+    const drafts = jobs.map((job) => `<article class="social-row">
+      <div><strong>${esc(job.title)}</strong><small>${esc("素材已接收")}</small></div>
+      <button class="e-button e-small" data-kpos-work="${esc(job.id)}">打开素材</button>
+    </article>`).join("");
+    return `<section class="e-section">
+      <div class="e-sectionhead"><h2>KPOS 泰国作品</h2><button class="e-button e-small" data-action="kpos-refresh">刷新</button></div>
+      ${connection}${error ? `<p role="status">${esc(error)}</p>` : ""}
+      ${account && kpos.receiving ? "<p>正在接收作品…</p>" : ""}${drafts}
+    </section>`;
+  }
   function wechatTools() {
     const settings = workspace.settings.wechatTools;
     const profiles = socialRecords.profiles;
@@ -271,6 +290,7 @@
         : profiles.filter((p) => p.categories.includes(profileCategory));
     return `<div class="e-pagebody wechat-tools">
       <div class="e-sectionhead"><h1>微信工具</h1><button class="e-button e-small" data-action="wechat-chats" data-needs-idle>返回微信聊天</button></div>
+      ${kposWorksPanel()}
       <section class="e-section"><div class="e-sectionhead"><h2>发朋友圈</h2><button class="e-button e-small" data-action="wechat-feed" data-needs-idle>查看朋友圈</button></div>
       <label class="e-field">正文<textarea id="moment-text" class="e-editor" rows="3" maxlength="1500" placeholder="写下想分享的内容">${esc(momentText)}</textarea></label>
       <div class="control-row"><button class="e-button e-primary e-small" data-action="wechat-moment-text" data-needs-idle>去微信检查并发表</button><button class="e-button e-small" data-action="wechat-moment-media" data-needs-idle>选图片或视频</button><button class="e-button e-small" data-action="wechat-moment-copy">复制正文</button></div>
@@ -497,7 +517,7 @@
       if (page === "channels") action(permissionRefresh);
       if (page === "wechatTools")
         action(async () => {
-          socialRecords = await api.wechatToolsLoad();
+          [socialRecords, kpos] = await Promise.all([api.wechatToolsLoad(), api.kposStatus()]);
           render();
         });
       if (page === "logs")
@@ -562,7 +582,21 @@
       drawCalibration();
       return;
     }
+    if (b.dataset.kposWork) {
+      action(async () => {
+        try { await api.kposOpen(b.dataset.kposWork); }
+        finally { kpos = await api.kposStatus(); render(); }
+      });
+      return;
+    }
     const type = b.dataset.action;
+    if (type === "kpos-connect") action(async () => {
+      kpos = await api.kposConnect({ code: $("#kpos-code").value });
+      render();
+    });
+    if (type === "kpos-import") action(async () => { kpos = await api.kposImport(); render(); });
+    if (type === "kpos-disconnect") action(async () => { kpos = await api.kposDisconnect(); render(); });
+    if (type === "kpos-refresh") action(async () => { kpos = await api.kposStatus(); render(); });
     if (type === "wechat-tools-save")
       action(async () => {
         workspace = await api.wechatToolsSettings({

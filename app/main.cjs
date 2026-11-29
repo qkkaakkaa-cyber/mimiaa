@@ -29,6 +29,7 @@ const {
 const { validateEndpoint } = require("./lib/domain.cjs");
 const { readBusinessDocument } = require("./lib/documents.cjs");
 const { WeChatTools } = require("./lib/wechat-tools.cjs");
+const { KPOSWorks } = require("./lib/kpos-works.cjs");
 const defaultAIModel = {
   baseUrl: "https://api.moonshot.cn/v1",
   name: "kimi-k3.1-pro",
@@ -47,6 +48,7 @@ let window,
   agent,
   native,
   wechatTools,
+  kposWorks,
   sessionKey = "",
   sessionKeyBase = "";
 const uiFile = path.join(__dirname, "renderer/index.html");
@@ -223,6 +225,25 @@ function createWindow() {
   window.loadFile(uiFile);
 }
 function register() {
+  safeIPC("kpos:status", () => kposWorks.status());
+  safeIPC("kpos:connect", async ({ code } = {}) => {
+    const status = await kposWorks.connect(code);
+    void kposWorks.poll();
+    return status;
+  });
+  safeIPC("kpos:disconnect", () => kposWorks.disconnect());
+  safeIPC("kpos:import", async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(window, {
+      properties: ["openFile"],
+      filters: [{ name: "KPOS 作品交接指令", extensions: ["json"] }],
+    });
+    if (!canceled && filePaths[0]) await kposWorks.importFile(filePaths[0]);
+    return kposWorks.status();
+  });
+  safeIPC("kpos:open", async (id) => {
+    const error = await shell.openPath(await kposWorks.receivedFolder(id));
+    if (error) throw new Error("无法打开作品目录。");
+  });
   safeIPC("wechat-tools:load", () => store.data.wechatRecords);
   safeIPC("wechat-tools:settings", (value) =>
     store.settings({ ...store.data.settings, wechatTools: value }),
@@ -433,6 +454,29 @@ app
       preferences: systemPreferences,
       idleTime: () => powerMonitor.getSystemIdleTime(),
     });
+    kposWorks = new KPOSWorks({
+      directory: path.join(store.dir, "kpos-works"),
+      credentials: {
+        available: () => safeStorage.isEncryptionAvailable(),
+        account: () => store.data.kposConnection?.account ?? null,
+        get: () => {
+          const stored = store.data.kposConnection?.token;
+          return stored ? safeStorage.decryptString(Buffer.from(stored, "base64")) : "";
+        },
+        save: (token, owner, name) => {
+          store.data.kposConnection = {
+            token: safeStorage.encryptString(token).toString("base64"),
+            account: { owner, name },
+          };
+          store.flush();
+        },
+        clear: () => {
+          delete store.data.kposConnection;
+          store.flush();
+        },
+      },
+    });
+    setInterval(() => { if (!systemHolds.size) void kposWorks.poll(); }, 12000).unref();
     wechatTools = new WeChatTools({
       native,
       store,
