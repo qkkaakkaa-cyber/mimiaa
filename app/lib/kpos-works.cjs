@@ -111,12 +111,19 @@ class KPOSWorks {
     });
     try {
       await this.saveWork(job, route, { lease: job.lease });
-      this.onReceived?.(this.credentials.account().owner, job.id);
     } catch (error) {
       await uploadState("failed", error.message).catch(() => {});
       throw error;
     }
     await uploadState("received");
+    this.onReceived?.(this.credentials.account().owner, job.id);
+  }
+
+  async reportUploadStatus(owner, id, status) {
+    if (this.credentials.account()?.owner !== owner || !UUID_PATTERN.test(id)) {
+      throw new Error("KPOS 交接账号已变更。");
+    }
+    return this.request(`/weixiang/jobs/${id}/upload-status`, { body: status });
   }
 
   async importFile(file) {

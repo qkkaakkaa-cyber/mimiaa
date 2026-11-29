@@ -233,7 +233,9 @@ async function kposStatus() {
 }
 
 function pollChannelsUpload() {
-  void channelsUpload.poll().catch((error) => console.error("视频号上传队列:", error));
+  const sync = () => channelsUpload.syncReports().catch((error) => console.error("视频号上传状态:", error.message));
+  void sync();
+  void channelsUpload.poll().then(sync).catch((error) => console.error("视频号上传队列:", error.message));
 }
 
 function register() {
@@ -514,6 +516,7 @@ app
       store,
       account: () => store.data.kposConnection?.account?.owner,
       receivedWork: (id) => kposWorks.receivedWork(id),
+      reportWork: (owner, id, report) => kposWorks.reportUploadStatus(owner, id, report),
       page: new WeChatChannelsPage({ BrowserWindow, session }),
       canRun: () => !systemHolds.size,
     });

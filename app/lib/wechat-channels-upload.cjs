@@ -1,10 +1,11 @@
 const sameTarget = (a, b) => a?.name === b?.name && a?.avatar === b?.avatar;
 
 class WeChatChannelsUpload {
-  constructor({ store, account, receivedWork, page, canRun }) {
-    Object.assign(this, { store, account, receivedWork, page, canRun });
+  constructor({ store, account, receivedWork, page, canRun, reportWork }) {
+    Object.assign(this, { store, account, receivedWork, page, canRun, reportWork });
     this.active = null;
     this.loginWindow = null;
+    this.reporting = false;
   }
 
   group(owner) {
@@ -74,7 +75,10 @@ class WeChatChannelsUpload {
     const target = await this.page.readAccount(login.window);
     if (this.account() !== owner || this.loginWindow !== login || login.window.isDestroyed() || this.active)
       throw new Error("请等当前上传完成，再启用或更换视频号。");
-    this.save(owner, { ...this.group(owner), enabled: true, target, error: "" });
+    const group = this.group(owner);
+    const jobs = Object.fromEntries(Object.entries(group.jobs).map(([id, job]) =>
+      [id, job.state === "queued" && !job.target ? { ...job, target } : job]));
+    this.save(owner, { ...group, enabled: true, target, error: "", jobs });
     login.window.destroy();
     this.loginWindow = null;
   }
@@ -87,14 +91,15 @@ class WeChatChannelsUpload {
   enqueue(owner, id, manual = false) {
     const group = this.group(owner);
     const previous = group.jobs[id];
-    if (!group.enabled || owner !== this.account() ||
+    if (owner !== this.account() ||
         (previous && (!manual || previous.state === "saved" || this.active?.id === id)))
       return;
     this.save(owner, {
       ...group,
       jobs: {
         ...group.jobs,
-        [id]: { state: "queued", target: group.target, queuedAt: new Date().toISOString() },
+        [id]: { state: "queued", target: group.enabled ? group.target : null, queuedAt: new Date().toISOString(),
+          reportToKpos: !manual || previous?.reportToKpos === true },
       },
     });
   }
@@ -105,6 +110,40 @@ class WeChatChannelsUpload {
       throw new Error("请先启用视频号自动上传。");
     await this.receivedWork(id);
     this.enqueue(owner, id, true);
+  }
+
+  uploadReport(owner, id, job, group) {
+    if (job.state === "uploading" && (this.active?.id !== id || this.active.owner !== owner)) {
+      return { state: "review", note: "上次上传中断，请核对视频号草稿箱。" };
+    }
+    if (job.state === "queued" && (!group.enabled || group.error || !sameTarget(job.target, group.target))) {
+      return { state: "paused", note: group.error ||
+        (!group.enabled ? "微响的自动上传已关闭。" : "视频号已更换，请确认目标后重新排队。") };
+    }
+    return { state: job.state, note: job.note || "" };
+  }
+
+  async syncReports() {
+    const owner = this.account();
+    if (!owner || !this.reportWork || this.reporting || !this.canRun()) return;
+    this.reporting = true;
+    try {
+      const group = this.group(owner);
+      for (const [id, job] of Object.entries(group.jobs)) {
+        if (this.account() !== owner) return;
+        if (!job.reportToKpos) continue;
+        const report = this.uploadReport(owner, id, job, group);
+        const stamp = JSON.stringify(report);
+        if (job.reported === stamp) continue;
+        await this.reportWork(owner, id, report);
+        const latest = this.group(owner);
+        if (latest.jobs[id] === job) {
+          this.save(owner, { ...latest, jobs: { ...latest.jobs, [id]: { ...job, reported: stamp } } });
+        }
+      }
+    } finally {
+      this.reporting = false;
+    }
   }
 
   async poll() {

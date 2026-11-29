@@ -20,6 +20,7 @@ async function setup(t, upload) {
   let owner = "operator-a";
   let channels;
   const results = [];
+  const reports = [];
   const kpos = new KPOSWorks({
     directory: path.join(directory, "kpos"),
     credentials: { account: () => ({ owner }), get: () => "fixture-token" },
@@ -57,11 +58,12 @@ async function setup(t, upload) {
       receivedWork: (id) => kpos.receivedWork(id),
       page,
       canRun: () => true,
+      reportWork: async (account, id, report) => reports.push({ account, id, ...report }),
     });
     return channels;
   };
   restart();
-  return { kpos, channels, page, results, restart, switchOwner: (next) => { owner = next; } };
+  return { kpos, channels, page, results, reports, restart, switchOwner: (next) => { owner = next; } };
 }
 
 async function enable(channels) {
@@ -136,4 +138,30 @@ test("微信要求重新登录时暂停发送并保留待上传任务", async (t
   await enable(channels);
   await channels.poll();
   assert.equal(channels.status([{ id: jobId }]).jobs[jobId].state, "saved");
+});
+
+test("自动收到作品后回传暂停、待上传、上传中和草稿保存状态，重启不重复回传", async (t) => {
+  let release, transferring;
+  const uploadCanFinish = new Promise((resolve) => { release = resolve; });
+  const transferStarted = new Promise((resolve) => { transferring = resolve; });
+  const { channels, kpos, reports, results, restart } = await setup(t, async (work) => {
+    work.onTransfer();
+    transferring();
+    await uploadCanFinish;
+  });
+  await kpos.poll();
+  assert.deepEqual(results, ["received"]);
+  await channels.syncReports();
+  assert.equal(reports.at(-1).state, "paused");
+  assert.match(reports.at(-1).note, /未开启|已关闭/);
+  await enable(channels);
+  await channels.syncReports();
+  const processing = channels.poll();
+  await transferStarted;
+  try { await channels.syncReports(); } finally { release(); }
+  await processing;
+  await channels.syncReports();
+  await restart().syncReports();
+  assert.deepEqual(reports.map(({ state }) => state), ["paused", "queued", "uploading", "saved"]);
+  assert(reports.every(({ account, id }) => account === "operator-a" && id === jobId));
 });
