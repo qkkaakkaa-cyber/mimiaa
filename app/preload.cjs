@@ -11,7 +11,7 @@ contextBridge.exposeInMainWorld("huixiang", {
   kposDisconnect: () => invoke("kpos:disconnect"),
   kposOpen: (id) => invoke("kpos:open", id),
   kposChannelsOpen: () => invoke("kpos:channels-open"),
-  kposChannelsEnable: () => invoke("kpos:channels-enable"),
+  kposChannelsEnable: (name) => invoke("kpos:channels-enable", name),
   kposChannelsDisable: () => invoke("kpos:channels-disable"),
   kposChannelsQueue: (id) => invoke("kpos:channels-queue", id),
   wechatToolsLoad: () => invoke("wechat-tools:load"),

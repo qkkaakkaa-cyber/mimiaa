@@ -30,7 +30,7 @@ const { validateEndpoint } = require("./lib/domain.cjs");
 const { readBusinessDocument } = require("./lib/documents.cjs");
 const { WeChatTools } = require("./lib/wechat-tools.cjs");
 const { KPOSWorks } = require("./lib/kpos-works.cjs");
-const { WeChatChannelsPage } = require("./lib/wechat-channels-page.cjs");
+const { WeChatChannelsDesktop } = require("./lib/wechat-channels-desktop.cjs");
 const { WeChatChannelsUpload } = require("./lib/wechat-channels-upload.cjs");
 const defaultAIModel = {
   baseUrl: "https://api.moonshot.cn/v1",
@@ -56,6 +56,7 @@ let window,
   sessionKeyBase = "";
 const uiFile = path.join(__dirname, "renderer/index.html");
 const systemHolds = new Set();
+const kposPollInterval = 60_000;
 const nativeBinary = app.isPackaged
   ? path.join(process.resourcesPath, "native/HuixiangBridge")
   : path.join(__dirname, "../native/bin/HuixiangBridge");
@@ -238,11 +239,15 @@ function pollChannelsUpload() {
   void channelsUpload.poll().then(sync).catch((error) => console.error("视频号上传队列:", error.message));
 }
 
+function pollKpos() {
+  void kposWorks.poll(() => !systemHolds.size);
+}
+
 function register() {
   safeIPC("kpos:status", kposStatus);
   safeIPC("kpos:connect", async ({ code } = {}) => {
     await kposWorks.connect(code);
-    void kposWorks.poll();
+    pollKpos();
     return kposStatus();
   });
   safeIPC("kpos:disconnect", async () => {
@@ -262,8 +267,8 @@ function register() {
     if (error) throw new Error("无法打开作品目录。");
   });
   safeIPC("kpos:channels-open", () => channelsUpload.open());
-  safeIPC("kpos:channels-enable", async () => {
-    await channelsUpload.enable();
+  safeIPC("kpos:channels-enable", async (name) => {
+    await channelsUpload.enable(name);
     pollChannelsUpload();
     return kposStatus();
   });
@@ -486,12 +491,12 @@ app
       preferences: systemPreferences,
       idleTime: () => powerMonitor.getSystemIdleTime(),
     });
+    native.control.channelsIdleTime();
     kposWorks = new KPOSWorks({
       directory: path.join(store.dir, "kpos-works"),
-      onReceived: (owner, id) => {
-        channelsUpload.enqueue(owner, id);
-        pollChannelsUpload();
-      },
+      onReceived: (owner, id, remoteId) => channelsUpload.enqueue(owner, id, { remoteId }),
+      onAcknowledged: pollChannelsUpload,
+      selectCanonical: (owner, works) => channelsUpload.selectCanonical(owner, works),
       credentials: {
         available: () => safeStorage.isEncryptionAvailable(),
         account: () => store.data.kposConnection?.account ?? null,
@@ -516,14 +521,21 @@ app
       store,
       account: () => store.data.kposConnection?.account?.owner,
       receivedWork: (id) => kposWorks.receivedWork(id),
+      workAliases: async () => (await kposWorks.catalog()).aliases,
       reportWork: (owner, id, report) => kposWorks.reportUploadStatus(owner, id, report),
-      page: new WeChatChannelsPage({ BrowserWindow, session }),
+      page: new WeChatChannelsDesktop({
+        native,
+        tools: {
+          views: () => wechatTools.views(),
+          tap: (...args) => wechatTools.tap(...args),
+        },
+        isAvailable: () => !systemHolds.size && !agent?.running,
+        inputIdleSeconds: () => native.control.channelsIdleTime(),
+      }),
       canRun: () => !systemHolds.size,
     });
-    setInterval(() => {
-      if (!systemHolds.size) void kposWorks.poll();
-      pollChannelsUpload();
-    }, 12000).unref();
+    setInterval(pollKpos, kposPollInterval).unref();
+    setInterval(pollChannelsUpload, 12_000).unref();
     wechatTools = new WeChatTools({
       native,
       store,
@@ -603,6 +615,8 @@ app
     updateTray(agent.state());
     createWindow();
     resumeReception();
+    pollKpos();
+    pollChannelsUpload();
     globalShortcut.register("CommandOrControl+Shift+.", () => {
       pauseReception("已通过快捷键紧急暂停");
       showWorkbench();
@@ -618,10 +632,14 @@ app
     powerMonitor.on("unlock-screen", () => {
       systemHolds.delete("lock");
       resumeReception();
+      pollKpos();
+      pollChannelsUpload();
     });
     powerMonitor.on("resume", () => {
       systemHolds.delete("sleep");
       resumeReception();
+      pollKpos();
+      pollChannelsUpload();
     });
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([

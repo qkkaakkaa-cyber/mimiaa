@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -55,8 +56,9 @@ CGRect bounds(AXUIElementRef window) {
   if(position)CFRelease(position);if(size)CFRelease(size);
   return CGRectMake(p.x,p.y,s.width,s.height);
 }
+NSString *stringAttr(AXUIElementRef node, CFStringRef key);
 struct Target {
-  pid_t pid;CGRect frame;AXUIElementRef app;
+  pid_t pid;CGRect frame;AXUIElementRef app;NSString *title=nil;
   Target(napi_env env,napi_value params) {
     if(!AXIsProcessTrusted())throw std::runtime_error("微响尚未获得辅助功能权限，请在系统设置中开启");
     double rawPID=number(env,params,"pid");
@@ -68,15 +70,23 @@ struct Target {
     napi_value box=field(env,params,"frame");
     frame=CGRectMake(number(env,box,"x"),number(env,box,"y"),number(env,box,"w"),number(env,box,"h"));
     if(frame.size.width<300 || frame.size.height<300)throw std::runtime_error("微信窗口尺寸无效");
+    bool hasTitle=false;napi_has_named_property(env,params,"windowTitle",&hasTitle);
+    if(hasTitle){
+      auto name=text(env,params,"windowTitle");
+      title=[[NSString alloc] initWithCharacters:reinterpret_cast<const UniChar *>(name.data()) length:name.size()];
+    }
     app=AXUIElementCreateApplication(pid);
   }
   ~Target(){CFRelease(app);}
+  bool matches(AXUIElementRef window) const {
+    return close(bounds(window),frame) && (!title.length || [stringAttr(window,kAXTitleAttribute) isEqualToString:title]);
+  }
   void assertFocused() {
     if([NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier!=pid)
       throw std::runtime_error("微信焦点已变化，已取消操作");
     CFTypeRef focused=nullptr;
     AXError status=AXUIElementCopyAttributeValue(app,kAXFocusedWindowAttribute,&focused);
-    bool matches=status==kAXErrorSuccess && focused && CFGetTypeID(focused)==AXUIElementGetTypeID() && close(bounds((AXUIElementRef)focused),frame);
+    bool matches=status==kAXErrorSuccess && focused && CFGetTypeID(focused)==AXUIElementGetTypeID() && this->matches((AXUIElementRef)focused);
     if(focused)CFRelease(focused);
     if(!matches)throw std::runtime_error("当前窗口与选定的微信窗口不一致");
   }
@@ -96,7 +106,7 @@ AXUIElementRef findTargetWindow(const Target &target) {
   AXUIElementRef chosen=nullptr;CFArrayRef windows=(CFArrayRef)raw;
   for(CFIndex i=0;i<CFArrayGetCount(windows);i++) {
     AXUIElementRef candidate=(AXUIElementRef)CFArrayGetValueAtIndex(windows,i);
-    if(close(bounds(candidate),target.frame)){chosen=(AXUIElementRef)CFRetain(candidate);break;}
+    if(target.matches(candidate)){chosen=(AXUIElementRef)CFRetain(candidate);break;}
   }
   CFRelease(raw);
   if(!chosen)throw std::runtime_error("微信窗口布局已变化，请重新读取");
@@ -239,7 +249,15 @@ void settleCapture(napi_threadsafe_function callback,NSDictionary *value,NSStrin
 }
 napi_value Capture(napi_env env,napi_callback_info info){
  napi_value arg;size_t count=1;napi_get_cb_info(env,info,&count,&arg,nullptr,nullptr);
- double requested;try{requested=number(env,arg,"windowId");}catch(const std::exception &e){napi_throw_error(env,nullptr,e.what());return nullptr;}
+ double requested,scale=1;bool composited=false;try{
+  requested=number(env,arg,"windowId");
+  bool hasScale=false;napi_has_named_property(env,arg,"scale",&hasScale);
+  if(hasScale)scale=number(env,arg,"scale");
+  if(scale!=1 && scale!=2)throw std::runtime_error("无效的微信截图比例");
+  bool hasComposite=false;napi_has_named_property(env,arg,"composited",&hasComposite);
+  if(hasComposite&&napi_get_value_bool(env,field(env,arg,"composited"),&composited)!=napi_ok)
+    throw std::runtime_error("无效的微信截图配置");
+ }catch(const std::exception &e){napi_throw_error(env,nullptr,e.what());return nullptr;}
  napi_deferred deferred;napi_value promise;napi_create_promise(env,&deferred,&promise);
  napi_value resourceName;napi_create_string_utf8(env,"HuixiangCapture",NAPI_AUTO_LENGTH,&resourceName);
  napi_threadsafe_function callback;auto *context=new CaptureContext{deferred};
@@ -251,14 +269,47 @@ napi_value Capture(napi_env env,napi_callback_info info){
   dispatch_async(dispatch_get_main_queue(), ^{
    SCWindow *selected=nil;for(SCWindow *candidate in content.windows)if(candidate.windowID==(CGWindowID)requested){selected=candidate;break;}
    if(!selected || ![@[@"com.tencent.xinWeChat",@"com.tencent.WeChat"] containsObject:selected.owningApplication.bundleIdentifier]){settleCapture(callback,nil,@"未找到可核对的微信窗口");return;}
-   SCContentFilter *filter=[[SCContentFilter alloc] initWithDesktopIndependentWindow:selected];
-   SCStreamConfiguration *config=[SCStreamConfiguration new];config.width=(size_t)selected.frame.size.width;config.height=(size_t)selected.frame.size.height;config.showsCursor=NO;config.ignoreShadowsSingleWindow=YES;
-   [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image,NSError *error){
+   SCStreamConfiguration *config=[SCStreamConfiguration new];config.width=(size_t)(selected.frame.size.width*scale);config.height=(size_t)(selected.frame.size.height*scale);config.showsCursor=NO;config.ignoreShadowsSingleWindow=YES;
+   SCContentFilter *filter=nil;
+   if(composited){
+    if(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=selected.owningApplication.processID){
+      settleCapture(callback,nil,@"请把微信放在前台");return;
+    }
+    SCDisplay *display=nil;
+    for(SCDisplay *candidate in content.displays){
+      if(CGRectContainsRect(candidate.frame,selected.frame)){display=candidate;break;}
+    }
+    if(!display){settleCapture(callback,nil,@"请把完整微信窗口放在同一个屏幕上");return;}
+    config.sourceRect=CGRectOffset(selected.frame,-display.frame.origin.x,-display.frame.origin.y);
+    NSRunningApplication *wechat=[NSRunningApplication runningApplicationWithProcessIdentifier:selected.owningApplication.processID];
+    NSString *embeddedProgramDirectory=[wechat.bundleURL.path stringByAppendingString:@"/Contents/"];
+    NSMutableArray<SCRunningApplication *> *applications=[NSMutableArray arrayWithObject:selected.owningApplication];
+    for(SCRunningApplication *app in content.applications){
+      if(app.processID==selected.owningApplication.processID)continue;
+      NSRunningApplication *running=[NSRunningApplication runningApplicationWithProcessIdentifier:app.processID];
+      if(embeddedProgramDirectory.length && [running.executableURL.path hasPrefix:embeddedProgramDirectory])
+        [applications addObject:app];
+    }
+    filter=[[SCContentFilter alloc] initWithDisplay:display includingApplications:applications exceptingWindows:@[]];
+   }else{
+    filter=[[SCContentFilter alloc] initWithDesktopIndependentWindow:selected];
+   }
+   void (^finish)(CGImageRef,NSError *)=^(CGImageRef image,NSError *error){
     if(error||!image){settleCapture(callback,nil,error.localizedDescription?:@"微信截图失败");return;}
+    if(composited && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=selected.owningApplication.processID){
+      settleCapture(callback,nil,@"读取发表页时微信失去了焦点");return;
+    }
     NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithCGImage:image];NSData *png=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     NSDictionary *value=@{@"windowId":@((uint32_t)requested),@"width":@(CGImageGetWidth(image)),@"height":@(CGImageGetHeight(image)),@"image":[png base64EncodedStringWithOptions:0],@"window":@{@"pid":@(selected.owningApplication.processID),@"frame":rectJSON(selected.frame)}};
     settleCapture(callback,value,nil);
-   }];
+   };
+   if(@available(macOS 15.2,*)){
+    if(composited){
+     [SCScreenshotManager captureImageInRect:selected.frame completionHandler:finish];
+     return;
+    }
+   }
+   [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:finish];
   });
  }];return promise;
 }
@@ -532,6 +583,107 @@ void pressSend(napi_env env,napi_value params){
 }
 napi_value SetComposer(napi_env e,napi_callback_info i){return run(e,i,setComposer);}
 napi_value PressSend(napi_env e,napi_callback_info i){return run(e,i,pressSend);}
+
+void channelsScroll(napi_env env,napi_value params) {
+  Target target(env,params);
+  target.assertFocused();
+  double x=number(env,params,"x"),y=number(env,params,"y"),pixels=number(env,params,"pixels");
+  if(x<=0||x>=1||y<=0||y>=1||std::abs(pixels)>2400)
+    throw std::runtime_error("视频号滚动位置无效");
+  CGEventRef event=CGEventCreateScrollWheelEvent(nullptr,kCGScrollEventUnitPixel,1,(int)pixels);
+  if(!event) throw std::runtime_error("无法创建视频号滚动事件");
+  CGEventSetLocation(event,CGPointMake(target.frame.origin.x+x*target.frame.size.width,
+    target.frame.origin.y+y*target.frame.size.height));
+  lastAutomationEvent=NSProcessInfo.processInfo.systemUptime;
+  CGEventSetIntegerValueField(event,kCGEventSourceUserData,automationEventTag);
+  CGEventPost(kCGHIDEventTap,event);
+  CFRelease(event);
+}
+
+void channelsKey(CGKeyCode code, CGEventFlags flags=0) {
+  CGEventRef down=CGEventCreateKeyboardEvent(nullptr,code,true);
+  CGEventRef up=CGEventCreateKeyboardEvent(nullptr,code,false);
+  if(!down||!up){if(down)CFRelease(down);if(up)CFRelease(up);throw std::runtime_error("无法操作视频号文件选择器");}
+  markAutomation(down,up);
+  CGEventSetFlags(down,flags);CGEventSetFlags(up,flags);
+  CGEventPost(kCGHIDEventTap,down);CGEventPost(kCGHIDEventTap,up);
+  CFRelease(down);CFRelease(up);
+}
+
+void channelsInput(napi_env env,napi_value params) {
+  Target target(env,params);
+  target.assertFocused();
+  auto key=text(env,params,"key");
+  if(key==u"selectAll")channelsKey(0,kCGEventFlagMaskCommand);
+  else if(key==u"newline")channelsKey(36);
+  else throw std::runtime_error("不支持的视频号输入操作");
+}
+
+NSURL *selectedFileURL(AXUIElementRef root, int depth=0) {
+  if(depth>20)return nil;
+  CFTypeRef value=nullptr;
+  if(boolAttr(root,kAXSelectedAttribute)&&AXUIElementCopyAttributeValue(root,kAXURLAttribute,&value)==kAXErrorSuccess&&value){
+    if(CFGetTypeID(value)==CFURLGetTypeID())return CFBridgingRelease(value);
+    CFRelease(value);
+  }
+  CFTypeRef children=nullptr;
+  AXUIElementCopyAttributeValue(root,kAXChildrenAttribute,&children);
+  NSURL *result=nil;
+  if(children&&CFGetTypeID(children)==CFArrayGetTypeID()){
+    for(CFIndex i=0;i<CFArrayGetCount((CFArrayRef)children)&&!result;i++)
+      result=selectedFileURL((AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)children,i),depth+1);
+  }
+  if(children)CFRelease(children);
+  return result;
+}
+
+void channelsFile(napi_env env,napi_value params) {
+  Target target(env,params);
+  if(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=target.pid)
+    throw std::runtime_error("微信文件选择器已失去焦点");
+  NSString *step=longString(env,params,"step",24);
+  AXUIElementRef panel=findElement(target.app,@"open-panel",nil);
+  if(!panel)throw std::runtime_error("未找到微信承载的文件选择器");
+  if([step isEqualToString:@"navigate"]){
+    CFRelease(panel);
+    channelsKey(5,kCGEventFlagMaskCommand|kCGEventFlagMaskShift);
+  }else if([step isEqualToString:@"path"]){
+    CFRelease(panel);
+    AXUIElementRef field=findElement(target.app,@"PathTextField",nil);
+    if(!field)throw std::runtime_error("文件选择器未显示路径输入栏");
+    NSString *path=longString(env,params,"path",4096);
+    CFTypeRef focused=nullptr;
+    AXUIElementCopyAttributeValue(target.app,kAXFocusedUIElementAttribute,&focused);
+    const bool filled=AXUIElementSetAttributeValue(field,kAXValueAttribute,(__bridge CFStringRef)path)==kAXErrorSuccess &&
+      [stringAttr(field,kAXValueAttribute) isEqualToString:path] &&
+      (boolAttr(field,kAXFocusedAttribute) || (focused && CFEqual(field,focused)));
+    if(focused)CFRelease(focused);
+    CFRelease(field);
+    if(!filled)throw std::runtime_error("未能核对成片路径");
+    channelsKey(36);
+  }else if([step isEqualToString:@"open"] || [step isEqualToString:@"verify"]){
+    NSString *path=longString(env,params,"path",4096);
+    NSURL *selected=selectedFileURL(panel);
+    AXUIElementRef button=findElement(panel,@"OKButton",nil);
+    CFRelease(panel);
+    if(!button || ![selected.path.stringByStandardizingPath isEqualToString:path.stringByStandardizingPath] ||
+        !boolAttr(button,kAXEnabledAttribute)){
+      if(button)CFRelease(button);
+      throw std::runtime_error("微信选中的文件与 KPOS 成片不一致");
+    }
+    if([step isEqualToString:@"verify"]){CFRelease(button);return;}
+    AXError result=AXUIElementPerformAction(button,kAXPressAction);
+    CFRelease(button);
+    if(result!=kAXErrorSuccess)throw std::runtime_error("无法确认微信文件选择");
+  }else{
+    CFRelease(panel);
+    throw std::runtime_error("不支持的文件选择操作");
+  }
+}
+napi_value ChannelsScroll(napi_env e,napi_callback_info i){return run(e,i,channelsScroll);}
+napi_value ChannelsFile(napi_env e,napi_callback_info i){return run(e,i,channelsFile);}
+napi_value ChannelsInput(napi_env e,napi_callback_info i){return run(e,i,channelsInput);}
+
 napi_value WeChatInUse(napi_env env,napi_callback_info info) {
   napi_value value;
   napi_get_boolean(env, weChatInUse(), &value);
@@ -543,6 +695,34 @@ napi_value StopWeChatActivityMonitor(napi_env env,napi_callback_info info) {
   manualWeChatPID = 0;
   lastForegroundPID = 0;
   return done(env);
+}
+napi_value ChannelsIdleTime(napi_env env,napi_callback_info info) {
+  static id globalMonitor = nil;
+  static id localMonitor = nil;
+  static NSTimeInterval lastInput = 0;
+  const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+  const NSTimeInterval hardwareIdle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType);
+  if (!globalMonitor && AXIsProcessTrusted()) {
+    lastInput = now - hardwareIdle;
+    const NSEventMask mask = NSEventMaskKeyDown | NSEventMaskMouseMoved | NSEventMaskScrollWheel |
+      NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown |
+      NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
+    void (^recordInput)(NSEvent *) = ^(NSEvent *event) {
+      CGEventRef raw = event.CGEvent;
+      if (raw && CGEventGetIntegerValueField(raw, kCGEventSourceUserData) != automationEventTag &&
+          CGEventGetIntegerValueField(raw, kCGEventSourceUnixProcessID) != NSProcessInfo.processInfo.processIdentifier)
+        lastInput = std::max(lastInput, event.timestamp);
+    };
+    globalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:recordInput];
+    if (!localMonitor)
+      localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        recordInput(event);
+        return event;
+      }];
+  }
+  napi_value value;
+  napi_create_double(env, globalMonitor ? std::max(0.0, now - lastInput) : hardwareIdle, &value);
+  return value;
 }
 napi_value FrontmostPID(napi_env env,napi_callback_info i){napi_value value;napi_create_int32(env,NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier,&value);return value;}
 void restoreFocus(napi_env env,napi_value params){
@@ -660,6 +840,10 @@ napi_value Init(napi_env env,napi_value exports){
     {"inspect",nullptr,Inspect,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"inspectSocial",nullptr,InspectSocial,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"writeMoment",nullptr,WriteMoment,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"channelsScroll",nullptr,ChannelsScroll,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"channelsFile",nullptr,ChannelsFile,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"channelsInput",nullptr,ChannelsInput,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"channelsIdleTime",nullptr,ChannelsIdleTime,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"isTrusted",nullptr,Trusted,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"focus",nullptr,Focus,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"clickInput",nullptr,Click,nullptr,nullptr,nullptr,napi_default,nullptr},

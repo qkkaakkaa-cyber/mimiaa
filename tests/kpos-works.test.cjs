@@ -58,3 +58,35 @@ test("成片在确认后换版时不接收混用版本", async (t) => {
   const [account] = await fs.readdir(directory);
   assert.deepEqual(await fs.readdir(path.join(directory, account)), []);
 });
+
+test("一轮查收领取队列中的多件作品，并在队列为空时结束", async (t) => {
+  const ids = ["e92a72db-4313-45f6-9da0-694fefccf286", "3013b6c7-e830-49bf-93ba-01e8b275e7be"];
+  const works = [work, "1b08bd04-57dc-43fa-8765-6133dd25a6fa"];
+  const received = [];
+  let claims = 0;
+  const { instance } = await setup(t, async (url, options) => {
+    const jobs = base + "/weixiang/jobs/";
+    if (url === jobs + "claim") {
+      const workId = works[claims];
+      const id = ids[claims++];
+      return Response.json({ job: id ? {
+        id, work_id: workId, title: savedTitle, video_bytes: bytes.length,
+        video_path: `/weixiang/jobs/${id}/video`, lease: id,
+      } : null });
+    }
+    const lease = options.headers["X-Weixiang-Lease"];
+    assert.ok(ids.includes(lease));
+    if (url === jobs + lease + "/video") return new Response(bytes, { headers });
+    assert.equal(url, jobs + lease + "/result");
+    assert.equal(JSON.parse(options.body).state, "received");
+    received.push(lease);
+    return Response.json({});
+  });
+  await Promise.all([instance.poll(), instance.poll()]);
+  assert.deepEqual(received, ids);
+  assert.equal(claims, 3);
+  for (const id of ids) {
+    const result = await instance.receivedWork(id);
+    assert.deepEqual(await fs.readFile(result.videoPath), bytes);
+  }
+});

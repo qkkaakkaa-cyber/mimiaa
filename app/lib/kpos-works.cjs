@@ -9,11 +9,13 @@ const BASE = "https://thais.com/kpos-th/api/mobile/v1";
 const UUID_PATTERN = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
 class KPOSWorks {
-  constructor({ directory, credentials, fetcher = fetch, onReceived }) {
+  constructor({ directory, credentials, fetcher = fetch, onReceived, onAcknowledged, selectCanonical }) {
     this.directory = directory;
     this.credentials = credentials;
     this.fetcher = fetcher;
     this.onReceived = onReceived;
+    this.onAcknowledged = onAcknowledged;
+    this.selectCanonical = selectCanonical;
     this.running = false;
     this.error = "";
   }
@@ -60,20 +62,39 @@ class KPOSWorks {
   async status() {
     const account = this.credentials.account();
     if (!account) return { account: null, jobs: [], error: this.error };
+    const { works } = await this.catalog();
+    const jobs = works.slice(0, 30).map(({ id, title, date }) => ({ id, title, date }));
+    return { account, jobs, error: this.error, receiving: this.running };
+  }
+
+  async catalog() {
+    const owner = this.credentials.account()?.owner;
+    if (!owner) return { works: [], aliases: new Map() };
     const ownerDirectory = this.accountDirectory();
     const ids = await fs.readdir(ownerDirectory).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const jobs = [];
+    const copies = new Map();
     for (const id of ids.filter((name) => UUID_PATTERN.test(name))) {
       try {
         const job = JSON.parse(await fs.readFile(path.join(ownerDirectory, id, "work.json"), "utf8"));
-        jobs.push({ id, title: job.title, date: job.date });
+        if (typeof job.title !== "string" || typeof job.date !== "string") continue;
+        const workId = UUID_PATTERN.test(job.work_id || "") ? job.work_id.toLowerCase() : id;
+        const group = copies.get(workId) || [];
+        group.push({ id, work_id: workId, title: job.title, date: job.date });
+        copies.set(workId, group);
       } catch { /* An incomplete local copy is not a draft. */ }
     }
-    jobs.sort((a, b) => b.date.localeCompare(a.date));
-    return { account, jobs: jobs.slice(0, 30), error: this.error, receiving: this.running };
+    const aliases = new Map();
+    const works = [...copies.values()].map((group) => {
+      group.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+      const primary = this.selectCanonical?.(owner, group) ?? group[0];
+      for (const { id } of group) aliases.set(id, primary.id);
+      return primary;
+    });
+    works.sort((a, b) => b.date.localeCompare(a.date));
+    return { works, aliases };
   }
 
   accountDirectory() {
@@ -88,14 +109,18 @@ class KPOSWorks {
     return path.join(this.accountDirectory(), id);
   }
 
-  async poll() {
-    if (!this.credentials.account() || this.running) return;
+  async poll(canReceive = () => true) {
+    if (!this.credentials.account() || this.running || !canReceive()) return;
     this.running = true;
     try {
-      const { job } = await this.request("/weixiang/jobs/claim", { body: {} });
-      this.error = "";
-      if (!job) return;
-      await this.receive(job);
+      const received = new Set();
+      while (canReceive()) {
+        const { job } = await this.request("/weixiang/jobs/claim", { body: {} });
+        this.error = "";
+        if (!job || received.has(job.id)) return;
+        await this.receive(job);
+        received.add(job.id);
+      }
     } catch (error) {
       this.error = error.status === 401 ? "KPOS 登录已失效，请重新连接。" : error.message;
     } finally {
@@ -105,18 +130,23 @@ class KPOSWorks {
 
   async receive(job) {
     const route = `/weixiang/jobs/${job.id}/video`;
-    if (job.video_path !== route) throw new Error("作品下载指令无效。");
+    if (!UUID_PATTERN.test(job.id || "") || !UUID_PATTERN.test(job.work_id || "") || job.video_path !== route)
+      throw new Error("作品下载指令无效。");
     const uploadState = (state, note = "") => this.request(`/weixiang/jobs/${job.id}/result`, {
       lease: job.lease, body: { state, note },
     });
+    let primary;
     try {
-      await this.saveWork(job, route, { lease: job.lease });
+      const { works } = await this.catalog();
+      primary = works.find((work) => work.work_id === job.work_id.toLowerCase());
+      if (!primary) await this.saveWork(job, route, { lease: job.lease });
+      this.onReceived?.(this.credentials.account().owner, primary?.id ?? job.id, job.id);
     } catch (error) {
       await uploadState("failed", error.message).catch(() => {});
       throw error;
     }
-    await uploadState("received");
-    this.onReceived?.(this.credentials.account().owner, job.id);
+    await uploadState("received", primary && primary.id !== job.id ? "作品已接收，沿用原任务状态。" : "");
+    this.onAcknowledged?.();
   }
 
   async reportUploadStatus(owner, id, status) {
@@ -147,6 +177,14 @@ class KPOSWorks {
     this.accountDirectory();
     this.running = true;
     try {
+      const { works } = await this.catalog();
+      const primary = works.find((entry) => entry.work_id === work.toLowerCase());
+      if (primary) {
+        this.onReceived?.(this.credentials.account().owner, primary.id, null);
+        this.onAcknowledged?.();
+        this.error = "";
+        return { work_id: primary.work_id, title: primary.title, video_path: path.join(this.jobDirectory(primary.id), "video.mp4") };
+      }
       const saved = await this.request(`/works/${work}`);
       if (saved.id !== work || !saved.can_share) throw new Error("当前 KPOS 账号无法导出这条作品。");
       const meta = await this.request(route, { method: "HEAD", asset: true });
@@ -158,7 +196,8 @@ class KPOSWorks {
       const id = [revision.slice(0, 8), revision.slice(8, 12), revision.slice(12, 16),
         revision.slice(16, 20), revision.slice(20, 32)].join("-");
       const result = await this.saveWork({ id, work_id: work, title: saved.title, video_bytes: saved.video_bytes }, route, { etag });
-      this.onReceived?.(this.credentials.account().owner, id);
+      this.onReceived?.(this.credentials.account().owner, id, null);
+      this.onAcknowledged?.();
       this.error = "";
       return result;
     } finally {

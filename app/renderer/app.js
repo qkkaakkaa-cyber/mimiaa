@@ -75,6 +75,7 @@
     practiceMessages = [],
     socialRecords = { profiles: [], drafts: [], moments: [] },
     kpos = { account: null, jobs: [], error: "" },
+    channelsName = "",
     momentText = "",
     profileCategory = "全部";
   const titles = {
@@ -269,19 +270,21 @@
          <button class="e-button e-primary e-small" data-action="kpos-connect">连接</button>`;
     const labels = {
       received: "素材已接收",
-      queued: "等待上传",
+      queued: "等待定时发表",
       uploading: "视频号上传中",
+      waitingForIdle: "等待停止操作满 1 分钟后继续",
       saved: "已保存到视频号草稿箱",
-      review: "请核对视频号草稿",
+      scheduled: "已定时发表",
+      review: "请核对视频号发表记录",
       failed: "素材读取失败",
     };
-    const drafts = jobs.map((job) => {
+    const works = jobs.map((job) => {
       const { state, note } = channels?.jobs[job.id] || { state: "received" };
       const canQueue = channels?.enabled && ["received", "failed", "review"].includes(state);
       return `<article class="social-row">
         <div><strong>${esc(job.title)}</strong><small>${esc(labels[state])}${note ? ` · ${esc(note)}` : ""}</small></div>
         <div class="control-row">
-          ${canQueue ? `<button class="e-button e-small" data-channels-queue="${esc(job.id)}" data-upload-state="${state}">${state === "received" ? "上传到视频号" : "重新排队"}</button>` : ""}
+          ${canQueue ? `<button class="e-button e-small" data-channels-queue="${esc(job.id)}" data-upload-state="${state}">${state === "received" ? "安排定时发表" : "重新排队"}</button>` : ""}
           <button class="e-button e-small" data-kpos-work="${esc(job.id)}">打开素材</button>
         </div>
       </article>`;
@@ -289,14 +292,16 @@
     return `<section class="e-section" id="kpos-works">
       <div class="e-sectionhead"><h2>KPOS 泰国作品</h2><button class="e-button e-small" data-action="kpos-refresh">刷新</button></div>
       ${connection}${error ? `<p role="status">${esc(error)}</p>` : ""}
-      ${channels ? `<div class="e-sectionhead"><h3>视频号自动上传</h3>
+      ${channels ? `<div class="e-sectionhead"><h3>桌面微信定时发表</h3>
         <span class="e-tag ${channels.enabled && !channels.error ? "e-green" : ""}">${channels.error ? "需处理" : channels.enabled ? "已启用" : "已关闭"}</span></div>
-        <p class="help-inline">${channels.name ? esc(channels.name) + " · " : ""}作品会上传并保存到视频号草稿箱。</p>
+        <p class="help-inline">确认视频号账号后，新作品会在上传后约 10 分钟自动发表。${agent.running ? "微信接待正在使用微信窗口，请先暂停接待。" : ""}</p>
         ${channels.error ? `<p role="status">${esc(channels.error)}</p>` : ""}
-        <div class="control-row"><button class="e-button e-small" data-action="kpos-channels-open">打开视频号助手</button>
+        ${channels.reportError ? `<p role="status">${esc(channels.reportError)}</p>` : ""}
+        <label class="e-field">视频号账号名称<input id="kpos-channels-name" type="text" maxlength="60" value="${esc(channelsName || channels.name)}" autocomplete="off"></label>
+        <div class="control-row"><button class="e-button e-small" data-action="kpos-channels-open">打开桌面微信发表页</button>
           <button class="e-button e-small" data-action="kpos-channels-enable">${channels.enabled ? "确认账号并继续" : "确认账号并启用"}</button>
-          ${channels.enabled ? '<button class="e-button e-small" data-action="kpos-channels-disable">暂停自动上传</button>' : ""}</div>` : ""}
-      ${account && kpos.receiving ? "<p>正在接收作品…</p>" : ""}${drafts}
+          ${channels.enabled ? '<button class="e-button e-small" data-action="kpos-channels-disable">暂停定时发表</button>' : ""}</div>` : ""}
+      ${account && kpos.receiving ? "<p>正在接收作品…</p>" : ""}${works}
     </section>`;
   }
   function wechatTools() {
@@ -513,8 +518,10 @@
     try {
       const status = await api.kposStatus();
       const panel = $("#kpos-works");
+      const editing = document.activeElement?.matches("input, textarea, select");
       if (page !== "wechatTools" || pending || !panel ||
-          panel.contains(document.activeElement) || JSON.stringify(status) === JSON.stringify(kpos)) return;
+          (editing && panel.contains(document.activeElement)) ||
+          JSON.stringify(status) === JSON.stringify(kpos)) return;
       kpos = status;
       panel.outerHTML = kposWorksPanel();
     } catch {
@@ -626,7 +633,7 @@
     }
     if (b.dataset.channelsQueue) {
       if (b.dataset.uploadState === "review" &&
-          !confirm("请先核对视频号草稿箱。确定这条作品需要重新上传吗？")) return;
+          !confirm("请先核对视频管理里的定时发表记录。确定这条作品需要重新上传吗？")) return;
       action(async () => {
         kpos = await api.kposChannelsQueue(b.dataset.channelsQueue);
         render();
@@ -639,11 +646,15 @@
       render();
     });
     if (type === "kpos-import") action(async () => { kpos = await api.kposImport(); render(); });
-    if (type === "kpos-disconnect") action(async () => { kpos = await api.kposDisconnect(); render(); });
+    if (type === "kpos-disconnect") action(async () => {
+      kpos = await api.kposDisconnect();
+      channelsName = "";
+      render();
+    });
     if (type === "kpos-refresh") action(async () => { kpos = await api.kposStatus(); render(); });
     if (type === "kpos-channels-open") action(() => api.kposChannelsOpen());
     if (type === "kpos-channels-enable") action(async () => {
-      kpos = await api.kposChannelsEnable();
+      kpos = await api.kposChannelsEnable($("#kpos-channels-name").value);
       render();
     });
     if (type === "kpos-channels-disable") action(async () => {
@@ -1111,6 +1122,7 @@
   root.addEventListener("input", (e) => {
     if (e.target.id === "reply-input") reply = e.target.value;
     if (e.target.id === "moment-text") momentText = e.target.value;
+    if (e.target.id === "kpos-channels-name") channelsName = e.target.value;
   });
   root.addEventListener("change", (e) => {
     if (e.target.id === "profile-category") {

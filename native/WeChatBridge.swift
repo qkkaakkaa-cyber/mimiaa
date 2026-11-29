@@ -120,7 +120,9 @@ func titleMatches(_ lines:[[String:Any]],_ expected:String,_ region:Region)->Boo
             case "ocr-image":
                 guard let base64=payload["image"] as? String,let data=Data(base64Encoded:base64),let rep=NSBitmapImageRep(data:data),let image=rep.cgImage else{throw BridgeError("无法读取本机截图")}
                 let request=VNRecognizeTextRequest();request.recognitionLevel = .accurate
-                request.recognitionLanguages=["zh-Hans","zh-Hant","en-US"];request.usesLanguageCorrection=false
+                request.recognitionLanguages=payload["includeThai"] as? Bool == true
+                    ? ["zh-Hans","zh-Hant","th-TH","en-US"] : ["zh-Hans","zh-Hant","en-US"]
+                request.usesLanguageCorrection=false
                 try VNImageRequestHandler(cgImage:image,options:[:]).perform([request])
                 let lines=(request.results ?? []).compactMap { observation -> [String:Any]? in
                     guard let text=observation.topCandidates(1).first,text.confidence>=0.45 else{return nil}
