@@ -108,3 +108,54 @@ test("最近查收只记录服务器成功响应，登录失效会单独提示",
   assert.equal(status.lastCheckedAt, good);
   assert.match(status.error, /登录已失效/);
 });
+
+test("自动交接先保存原封面再回执，封面下载中断会重试", async (t) => {
+  const id = "e92a72db-4313-45f6-9da0-694fefccf286";
+  const jobRoute = `/weixiang/jobs/${id}`;
+  const cover = Buffer.from("selected-jpeg");
+  let coverTransfers = 0;
+  const { instance } = await setup(t, async (url, options) => {
+    assert.equal(options.headers["X-Weixiang-Lease"], "fixture-lease");
+    if (url === base + jobRoute + "/video") return new Response(bytes, { headers });
+    if (url === base + jobRoute + "/cover") {
+      coverTransfers++;
+      return new Response(coverTransfers === 1 ? cover.subarray(0, 4) : cover, {
+        headers: { "Content-Type": "image/jpeg", "Content-Length": String(cover.length) },
+      });
+    }
+    assert.equal(url, base + jobRoute + "/result");
+    assert.equal(JSON.parse(options.body).state, "received");
+    assert.deepEqual(await fs.readFile(path.join(instance.jobDirectory(id), "cover.jpg")), cover);
+    return Response.json({});
+  });
+  const job = {
+    id, work_id: work, title: savedTitle, video_bytes: bytes.length, lease: "fixture-lease",
+    video_path: jobRoute + "/video", cover_path: jobRoute + "/cover", cover_bytes: cover.length,
+  };
+  await instance.receive(job);
+  assert.equal((await instance.status()).jobs[0].hasCover, true);
+  await instance.receive(job);
+  assert.equal(coverTransfers, 2);
+  await assert.rejects(instance.receive({ ...job, cover_path: "https://example.com/cover" }), /封面下载指令无效/);
+});
+
+test("打开之前收到的素材只补取封面，无需重新接收视频", async (t) => {
+  const id = "e92a72db-4313-45f6-9da0-694fefccf286";
+  const cover = Buffer.from("selected-jpeg");
+  let requests = 0;
+  const { instance } = await setup(t, async (url, options) => {
+    requests++;
+    assert.equal(url, base + `/weixiang/jobs/${id}/cover`);
+    assert.equal(options.headers["X-Weixiang-Lease"], undefined);
+    return new Response(cover, { headers: { "Content-Type": "image/jpeg", "Content-Length": String(cover.length) } });
+  });
+  const folder = instance.jobDirectory(id);
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "work.json"), "{}");
+  await fs.writeFile(path.join(folder, "video.mp4"), bytes);
+  assert.equal(await instance.receivedFolder(id), folder);
+  assert.equal(await instance.receivedFolder(id), folder);
+  assert.deepEqual(await fs.readFile(path.join(folder, "cover.jpg")), cover);
+  assert.deepEqual(await fs.readFile(path.join(folder, "video.mp4")), bytes);
+  assert.equal(requests, 1);
+});

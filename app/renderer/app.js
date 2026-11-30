@@ -282,7 +282,7 @@
       const { state, note } = channels?.jobs[job.id] || { state: "received" };
       const canQueue = channels?.enabled && ["received", "failed", "review"].includes(state);
       return `<article class="social-row">
-        <div><strong>${esc(job.title)}</strong><small>${esc(labels[state])}${note ? ` · ${esc(note)}` : ""}</small></div>
+        <div><strong>${esc(job.title)}</strong><small>${esc(labels[state])}${job.hasCover ? " · 含封面" : ""}${note ? ` · ${esc(note)}` : ""}</small></div>
         <div class="control-row">
           ${canQueue ? `<button class="e-button e-small" data-channels-queue="${esc(job.id)}" data-upload-state="${state}">${state === "received" ? "安排定时发表" : "重新排队"}</button>` : ""}
           <button class="e-button e-small" data-kpos-work="${esc(job.id)}">打开素材</button>

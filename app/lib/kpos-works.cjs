@@ -7,6 +7,7 @@ const { pipeline } = require("node:stream/promises");
 
 const BASE = "https://thais.com/kpos-th/api/mobile/v1";
 const UUID_PATTERN = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const COVER = "cover.jpg";
 
 class KPOSWorks {
   constructor({ directory, credentials, fetcher = fetch, onReceived, onAcknowledged, selectCanonical }) {
@@ -21,7 +22,7 @@ class KPOSWorks {
     this.lastCheckedAt = null;
   }
 
-  async request(route, { token = this.credentials.get(), body, lease, asset = false, method } = {}) {
+  async request(route, { token = this.credentials.get(), body, lease, asset = false, method, timeout } = {}) {
     const headers = { Accept: asset ? "*/*" : "application/json" };
     if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -31,7 +32,7 @@ class KPOSWorks {
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: "error",
-      signal: AbortSignal.timeout(asset ? 8 * 60 * 1000 : 15 * 1000),
+      signal: AbortSignal.timeout(timeout ?? (asset ? 8 * 60 * 1000 : 15 * 1000)),
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
@@ -66,7 +67,9 @@ class KPOSWorks {
     const account = this.credentials.account();
     if (!account) return { account: null, jobs: [], error: this.error };
     const { works } = await this.catalog();
-    const jobs = works.slice(0, 30).map(({ id, title, date }) => ({ id, title, date }));
+    const jobs = await Promise.all(works.slice(0, 30).map(async ({ id, title, date }) => ({
+      id, title, date, hasCover: await this.hasCover(this.jobDirectory(id)),
+    })));
     return { account, jobs, error: this.error, receiving: this.running, lastCheckedAt: this.lastCheckedAt };
   }
 
@@ -139,11 +142,19 @@ class KPOSWorks {
     const uploadState = (state, note = "") => this.request(`/weixiang/jobs/${job.id}/result`, {
       lease: job.lease, body: { state, note },
     });
+    const coverRoute = `/weixiang/jobs/${job.id}/cover`;
     let primary;
     try {
+      if (job.cover_path !== undefined && (job.cover_path !== coverRoute ||
+          !Number.isSafeInteger(job.cover_bytes) || job.cover_bytes < 1)) {
+        throw new Error("作品封面下载指令无效。");
+      }
       const { works } = await this.catalog();
       primary = works.find((work) => work.work_id === job.work_id.toLowerCase());
       if (!primary) await this.saveWork(job, route, { lease: job.lease });
+      else if (primary.id === job.id && job.cover_path) {
+        await this.restoreCover(job.id, this.jobDirectory(job.id), { lease: job.lease, size: job.cover_bytes });
+      }
       this.onReceived?.(this.credentials.account().owner, primary?.id ?? job.id, job.id);
     } catch (error) {
       await uploadState("failed", error.message).catch(() => {});
@@ -222,7 +233,12 @@ class KPOSWorks {
     await fs.mkdir(path.dirname(folder), { recursive: true, mode: 0o700 });
     const scratch = await fs.mkdtemp(path.join(path.dirname(folder), ".import-"));
     try {
-      await this.getVideo(route, job.video_bytes, path.join(scratch, "video.mp4"), { lease, etag });
+      await this.getAsset(route, path.join(scratch, "video.mp4"),
+        { lease, etag, size: job.video_bytes, mediaType: "video/mp4" });
+      if (job.cover_path) {
+        await this.getAsset(job.cover_path, path.join(scratch, COVER),
+          { lease, size: job.cover_bytes, mediaType: "image/jpeg" });
+      }
       await fs.writeFile(path.join(scratch, "title.txt"), job.title, { mode: 0o600 });
       await fs.writeFile(path.join(scratch, "work.json"), JSON.stringify({
         work_id: job.work_id, title: job.title, video: "video.mp4", date: new Date().toISOString(),
@@ -234,18 +250,20 @@ class KPOSWorks {
     }
   }
 
-  async getVideo(route, size, file, { lease, etag }) {
+  async getAsset(route, file, { lease, etag, size, mediaType }) {
+    const isCover = mediaType === "image/jpeg";
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const response = await this.request(route, { lease, asset: true });
-        if (!response.body || response.headers.get("Content-Type") !== "video/mp4" ||
-            Number(response.headers.get("Content-Length")) !== size ||
+        const response = await this.request(route, { lease, asset: true, timeout: isCover ? 10_000 : undefined });
+        const length = Number(response.headers.get("Content-Length"));
+        if (!response.body || response.headers.get("Content-Type") !== mediaType ||
+            !Number.isSafeInteger(length) || length < 1 || size !== undefined && length !== size ||
             etag && response.headers.get("ETag") !== etag) {
           await response.body?.cancel();
           throw Object.assign(new Error("收到的素材与保存作品版本不一致。"), { status: 409 });
         }
         await pipeline(Readable.fromWeb(response.body), createWriteStream(file, { flags: "wx", mode: 0o600 }));
-        if ((await fs.stat(file)).size !== size) throw new Error("视频下载中断。");
+        if ((await fs.stat(file)).size !== length) throw new Error(isCover ? "封面下载中断。" : "视频下载中断。");
         return;
       } catch (error) {
         await fs.rm(file, { force: true });
@@ -254,9 +272,31 @@ class KPOSWorks {
     }
   }
 
+  async hasCover(folder) {
+    const cover = await fs.lstat(path.join(folder, COVER)).catch(() => null);
+    return !!(cover?.isFile() && cover.size);
+  }
+
+  async restoreCover(id, folder, { lease, size } = {}) {
+    if (await this.hasCover(folder)) return;
+    const scratch = await fs.mkdtemp(path.join(folder, ".cover-"));
+    try {
+      const cover = path.join(scratch, COVER);
+      await this.getAsset(`/weixiang/jobs/${id}/cover`, cover, { lease, size, mediaType: "image/jpeg" });
+      await fs.rename(cover, path.join(folder, COVER));
+    } finally {
+      await fs.rm(scratch, { force: true, recursive: true });
+    }
+  }
+
   async receivedFolder(id) {
     const folder = this.jobDirectory(id);
     await fs.access(path.join(folder, "work.json"));
+    if ((await fs.lstat(folder)).isDirectory()) {
+      await this.restoreCover(id, folder).catch((error) => {
+        if (![404, 409].includes(error.status)) this.error = "封面暂时无法补取，可以重新打开素材重试。";
+      });
+    }
     return folder;
   }
 
