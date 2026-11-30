@@ -90,3 +90,21 @@ test("一轮查收领取队列中的多件作品，并在队列为空时结束",
     assert.deepEqual(await fs.readFile(result.videoPath), bytes);
   }
 });
+
+test("最近查收只记录服务器成功响应，登录失效会单独提示", async (t) => {
+  let expired = false;
+  const { instance } = await setup(t, async (url, options) => {
+    assert.equal(url, base + "/weixiang/jobs/claim");
+    assert.equal(options.method, "POST");
+    return expired ? Response.json({ error: "登录已过期" }, { status: 401 }) : Response.json({ job: null });
+  });
+  assert.equal((await instance.status()).lastCheckedAt, null);
+  await instance.poll();
+  const good = (await instance.status()).lastCheckedAt;
+  assert.ok(Date.parse(good) > 0);
+  expired = true;
+  await instance.poll();
+  const status = await instance.status();
+  assert.equal(status.lastCheckedAt, good);
+  assert.match(status.error, /登录已失效/);
+});

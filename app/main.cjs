@@ -240,11 +240,16 @@ function pollChannelsUpload() {
 }
 
 function pollKpos() {
-  void kposWorks.poll(() => !systemHolds.size);
+  // Receiving writes local files only. WeChat publishing has its own screen-lock guard.
+  void kposWorks.poll();
 }
 
 function register() {
   safeIPC("kpos:status", kposStatus);
+  safeIPC("kpos:refresh", () => {
+    pollKpos();
+    return kposStatus();
+  });
   safeIPC("kpos:connect", async ({ code } = {}) => {
     await kposWorks.connect(code);
     pollKpos();

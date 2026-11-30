@@ -6,6 +6,7 @@ const invoke = async (name, value) => {
 };
 contextBridge.exposeInMainWorld("huixiang", {
   kposStatus: () => invoke("kpos:status"),
+  kposRefresh: () => invoke("kpos:refresh"),
   kposConnect: (value) => invoke("kpos:connect", value),
   kposImport: () => invoke("kpos:import"),
   kposDisconnect: () => invoke("kpos:disconnect"),

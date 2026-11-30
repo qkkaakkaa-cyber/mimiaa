@@ -289,9 +289,13 @@
         </div>
       </article>`;
     }).join("");
+    const lastCheck = kpos.lastCheckedAt
+      ? "最近查收 " + new Date(kpos.lastCheckedAt).toLocaleString("zh-CN", { timeZone: "Asia/Bangkok", hour12: false }) + "（泰国时间）"
+      : "等待首次查收";
     return `<section class="e-section" id="kpos-works">
-      <div class="e-sectionhead"><h2>KPOS 泰国作品</h2><button class="e-button e-small" data-action="kpos-refresh">刷新</button></div>
+      <div class="e-sectionhead"><h2>KPOS 泰国作品</h2><button class="e-button e-small" data-action="kpos-refresh">立即查收</button></div>
       ${connection}${error ? `<p role="status">${esc(error)}</p>` : ""}
+      ${account ? `<p role="status">${esc(lastCheck)}</p>` : ""}
       ${channels ? `<div class="e-sectionhead"><h3>桌面微信定时发表</h3>
         <span class="e-tag ${channels.enabled && !channels.error ? "e-green" : ""}">${channels.error ? "需处理" : channels.enabled ? "已启用" : "已关闭"}</span></div>
         <p class="help-inline">确认视频号账号后，新作品会在上传后约 10 分钟自动发表。${agent.running ? "微信接待正在使用微信窗口，请先暂停接待。" : ""}</p>
@@ -651,7 +655,7 @@
       channelsName = "";
       render();
     });
-    if (type === "kpos-refresh") action(async () => { kpos = await api.kposStatus(); render(); });
+    if (type === "kpos-refresh") action(async () => { kpos = await api.kposRefresh(); render(); });
     if (type === "kpos-channels-open") action(() => api.kposChannelsOpen());
     if (type === "kpos-channels-enable") action(async () => {
       kpos = await api.kposChannelsEnable($("#kpos-channels-name").value);

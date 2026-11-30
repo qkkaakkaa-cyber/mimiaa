@@ -18,6 +18,7 @@ class KPOSWorks {
     this.selectCanonical = selectCanonical;
     this.running = false;
     this.error = "";
+    this.lastCheckedAt = null;
   }
 
   async request(route, { token = this.credentials.get(), body, lease, asset = false, method } = {}) {
@@ -48,6 +49,7 @@ class KPOSWorks {
     if (result.user?.workspace !== "th" || !result.token) throw new Error("请连接泰国 KPOS 账号");
     this.credentials.save(result.token, result.user.employee_id, result.user.name);
     this.error = "";
+    this.lastCheckedAt = null;
     return this.status();
   }
 
@@ -56,6 +58,7 @@ class KPOSWorks {
     if (this.credentials.get()) await this.request("/logout", { body: {} }).catch(() => {});
     this.credentials.clear();
     this.error = "";
+    this.lastCheckedAt = null;
     return this.status();
   }
 
@@ -64,7 +67,7 @@ class KPOSWorks {
     if (!account) return { account: null, jobs: [], error: this.error };
     const { works } = await this.catalog();
     const jobs = works.slice(0, 30).map(({ id, title, date }) => ({ id, title, date }));
-    return { account, jobs, error: this.error, receiving: this.running };
+    return { account, jobs, error: this.error, receiving: this.running, lastCheckedAt: this.lastCheckedAt };
   }
 
   async catalog() {
@@ -117,6 +120,7 @@ class KPOSWorks {
       while (canReceive()) {
         const { job } = await this.request("/weixiang/jobs/claim", { body: {} });
         this.error = "";
+        this.lastCheckedAt = new Date().toISOString();
         if (!job || received.has(job.id)) return;
         await this.receive(job);
         received.add(job.id);
