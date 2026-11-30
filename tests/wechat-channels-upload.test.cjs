@@ -23,20 +23,22 @@ async function setup(t, upload) {
   let owner = "operator-a";
   let channels;
   let claimId = jobId;
+  let category;
   const results = [];
   const reports = [];
   const downloads = [];
   const kpos = new KPOSWorks({
     directory: path.join(directory, "kpos"),
     credentials: { account: () => ({ owner }), get: () => "fixture-token" },
-    onReceived: (account, id, remoteId) => channels.enqueue(account, id, { remoteId }),
+    onReceived: (account, id, remoteId, category) => channels.enqueue(account, id, { remoteId, category }),
     selectCanonical: (account, works) => channels.selectCanonical(account, works),
     fetcher: async (url, { headers, body }) => {
       const route = new URL(url).pathname;
       if (route.endsWith("/claim")) {
+        assert.deepEqual(JSON.parse(body).categories, ["news", "military"]);
         return Response.json({
           job: { id: claimId, work_id: workId, title, lease: "fixture-lease",
-            video_path: `/weixiang/jobs/${claimId}/video`, video_bytes: video.length },
+            video_path: `/weixiang/jobs/${claimId}/video`, video_bytes: video.length, category },
         });
       }
       if (route.endsWith(videoRoute)) {
@@ -73,7 +75,8 @@ async function setup(t, upload) {
   restart();
   return { kpos, channels, page, results, reports, downloads, restart,
     switchOwner: (next) => { owner = next; },
-    setClaimId: (id) => { claimId = id; } };
+    setClaimId: (id) => { claimId = id; },
+    setCategory: (next) => { category = next; } };
 }
 
 async function enable(channels) {
@@ -326,4 +329,30 @@ test("桌面微信的发表按钮仅在时间和账号均已核对时触发", as
       assert.deepEqual(waitAt, interrupted ? [0, 59] : []);
     });
   }
+});
+
+test("军事作品接收有标签，等待军事账号并只发到军事视频号", async (t) => {
+  const targets = [];
+  const { channels, kpos, page, setCategory, reports } = await setup(t, async (work) => {
+    targets.push(work.target.name);
+    work.onTransfer();
+    work.beforeSubmit();
+    return receipt;
+  });
+  await channels.enable();
+  setCategory("military");
+  await kpos.poll();
+  assert.equal((await kpos.status()).jobs[0].category, "military");
+  await channels.poll();
+  assert.deepEqual(targets, []);
+  await channels.syncReports();
+  assert.equal(reports[0].state, "paused");
+  assert.match(reports[0].note, /军事/);
+  page.readAccount = async () => ({ ...target, name: "军事视频号" });
+  await channels.enable("军事视频号", "military");
+  await channels.poll();
+  await channels.syncReports();
+  assert.deepEqual(targets, ["军事视频号"]);
+  assert.equal(reports.at(-1).state, "scheduled");
+  assert.equal(channels.group("operator-a").target.name, target.name);
 });

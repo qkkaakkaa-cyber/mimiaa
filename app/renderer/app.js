@@ -76,6 +76,8 @@
     socialRecords = { profiles: [], drafts: [], moments: [] },
     kpos = { account: null, jobs: [], error: "" },
     channelsName = "",
+    militaryChannelsName = "",
+    channelsCategory = "news",
     momentText = "",
     profileCategory = "全部";
   const titles = {
@@ -262,6 +264,8 @@
   }
   function kposWorksPanel() {
     const { account, jobs, error, channels } = kpos;
+    const military = channelsCategory === "military";
+    const destination = military ? channels?.military : channels;
     const connection = account
       ? `<p>${esc(account.name || "泰国 KPOS")}</p>
          <div class="control-row"><button class="e-button e-small" data-action="kpos-import">导入交接指令</button>
@@ -280,9 +284,9 @@
     };
     const works = jobs.map((job) => {
       const { state, note } = channels?.jobs[job.id] || { state: "received" };
-      const canQueue = channels?.enabled && ["received", "failed", "review"].includes(state);
+      const canQueue = (job.category === "military" ? channels?.military?.enabled : channels?.enabled) && ["received", "failed", "review"].includes(state);
       return `<article class="social-row">
-        <div><strong>${esc(job.title)}</strong><small>${esc(labels[state])}${job.hasCover ? " · 含封面" : ""}${note ? ` · ${esc(note)}` : ""}</small></div>
+        <div><strong>${esc(job.title)}</strong>${job.category === "military" ? ' <span class="e-tag e-warm">军事</span>' : ""}<small>${esc(labels[state])}${job.hasCover ? " · 含封面" : ""}${note ? ` · ${esc(note)}` : ""}</small></div>
         <div class="control-row">
           ${canQueue ? `<button class="e-button e-small" data-channels-queue="${esc(job.id)}" data-upload-state="${state}">${state === "received" ? "安排定时发表" : "重新排队"}</button>` : ""}
           <button class="e-button e-small" data-kpos-work="${esc(job.id)}">打开素材</button>
@@ -296,15 +300,19 @@
       <div class="e-sectionhead"><h2>KPOS 泰国作品</h2><button class="e-button e-small" data-action="kpos-refresh">立即查收</button></div>
       ${connection}${error ? `<p role="status">${esc(error)}</p>` : ""}
       ${account ? `<p role="status">${esc(lastCheck)}</p>` : ""}
-      ${channels ? `<div class="e-sectionhead"><h3>桌面微信定时发表</h3>
-        <span class="e-tag ${channels.enabled && !channels.error ? "e-green" : ""}">${channels.error ? "需处理" : channels.enabled ? "已启用" : "已关闭"}</span></div>
+      ${destination ? `<div class="e-sectionhead"><h3>桌面微信定时发表</h3>
+        <span class="e-tag ${destination.enabled && !destination.error ? "e-green" : ""}">${destination.error ? "需处理" : destination.enabled ? "已启用" : "已关闭"}</span></div>
         <p class="help-inline">确认视频号账号后，新作品会在上传后约 10 分钟自动发表。${agent.running ? "微信接待正在使用微信窗口，请先暂停接待。" : ""}</p>
-        ${channels.error ? `<p role="status">${esc(channels.error)}</p>` : ""}
+        ${destination.error ? `<p role="status">${esc(destination.error)}</p>` : ""}
         ${channels.reportError ? `<p role="status">${esc(channels.reportError)}</p>` : ""}
-        <label class="e-field">视频号账号名称<input id="kpos-channels-name" type="text" maxlength="60" value="${esc(channelsName || channels.name)}" autocomplete="off"></label>
+        <label class="e-field">作品类别<select id="kpos-channels-category">
+          <option value="news" ${military ? "" : "selected"}>新闻</option>
+          <option value="military" ${military ? "selected" : ""}>军事</option>
+        </select></label>
+        <label class="e-field">视频号账号名称<input id="kpos-channels-name" type="text" maxlength="60" value="${esc((military ? militaryChannelsName : channelsName) || destination.name)}" autocomplete="off"></label>
         <div class="control-row"><button class="e-button e-small" data-action="kpos-channels-open">打开桌面微信发表页</button>
-          <button class="e-button e-small" data-action="kpos-channels-enable">${channels.enabled ? "确认账号并继续" : "确认账号并启用"}</button>
-          ${channels.enabled ? '<button class="e-button e-small" data-action="kpos-channels-disable">暂停定时发表</button>' : ""}</div>` : ""}
+          <button class="e-button e-small" data-action="kpos-channels-enable">${destination.enabled ? "确认账号并继续" : "确认账号并启用"}</button>
+          ${destination.enabled ? '<button class="e-button e-small" data-action="kpos-channels-disable">暂停定时发表</button>' : ""}</div>` : ""}
       ${account && kpos.receiving ? "<p>正在接收作品…</p>" : ""}${works}
     </section>`;
   }
@@ -653,16 +661,17 @@
     if (type === "kpos-disconnect") action(async () => {
       kpos = await api.kposDisconnect();
       channelsName = "";
+      militaryChannelsName = "";
       render();
     });
     if (type === "kpos-refresh") action(async () => { kpos = await api.kposRefresh(); render(); });
     if (type === "kpos-channels-open") action(() => api.kposChannelsOpen());
     if (type === "kpos-channels-enable") action(async () => {
-      kpos = await api.kposChannelsEnable($("#kpos-channels-name").value);
+      kpos = await api.kposChannelsEnable($("#kpos-channels-name").value, channelsCategory);
       render();
     });
     if (type === "kpos-channels-disable") action(async () => {
-      kpos = await api.kposChannelsDisable();
+      kpos = await api.kposChannelsDisable(channelsCategory);
       render();
     });
     if (type === "wechat-tools-save")
@@ -1126,9 +1135,16 @@
   root.addEventListener("input", (e) => {
     if (e.target.id === "reply-input") reply = e.target.value;
     if (e.target.id === "moment-text") momentText = e.target.value;
-    if (e.target.id === "kpos-channels-name") channelsName = e.target.value;
+    if (e.target.id === "kpos-channels-name") {
+      if (channelsCategory === "military") militaryChannelsName = e.target.value;
+      else channelsName = e.target.value;
+    }
   });
   root.addEventListener("change", (e) => {
+    if (e.target.id === "kpos-channels-category") {
+      channelsCategory = e.target.value;
+      render();
+    }
     if (e.target.id === "profile-category") {
       profileCategory = e.target.value;
       render();

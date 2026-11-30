@@ -67,8 +67,8 @@ class KPOSWorks {
     const account = this.credentials.account();
     if (!account) return { account: null, jobs: [], error: this.error };
     const { works } = await this.catalog();
-    const jobs = await Promise.all(works.slice(0, 30).map(async ({ id, title, date }) => ({
-      id, title, date, hasCover: await this.hasCover(this.jobDirectory(id)),
+    const jobs = await Promise.all(works.slice(0, 30).map(async ({ id, title, date, category }) => ({
+      id, title, date, category, hasCover: await this.hasCover(this.jobDirectory(id)),
     })));
     return { account, jobs, error: this.error, receiving: this.running, lastCheckedAt: this.lastCheckedAt };
   }
@@ -87,9 +87,10 @@ class KPOSWorks {
         const job = JSON.parse(await fs.readFile(path.join(ownerDirectory, id, "work.json"), "utf8"));
         if (typeof job.title !== "string" || typeof job.date !== "string") continue;
         const workId = UUID_PATTERN.test(job.work_id || "") ? job.work_id.toLowerCase() : id;
-        const group = copies.get(workId) || [];
-        group.push({ id, work_id: workId, title: job.title, date: job.date });
-        copies.set(workId, group);
+        const key = (job.category === "military" ? "military:" : "news:") + workId;
+        const group = copies.get(key) || [];
+        group.push({ id, work_id: workId, title: job.title, date: job.date, category: job.category === "military" ? "military" : "news" });
+        copies.set(key, group);
       } catch { /* An incomplete local copy is not a draft. */ }
     }
     const aliases = new Map();
@@ -121,7 +122,7 @@ class KPOSWorks {
     try {
       const received = new Set();
       while (canReceive()) {
-        const { job } = await this.request("/weixiang/jobs/claim", { body: {} });
+        const { job } = await this.request("/weixiang/jobs/claim", { body: { categories: ["news", "military"] } });
         this.error = "";
         this.lastCheckedAt = new Date().toISOString();
         if (!job || received.has(job.id)) return;
@@ -150,12 +151,13 @@ class KPOSWorks {
         throw new Error("作品封面下载指令无效。");
       }
       const { works } = await this.catalog();
-      primary = works.find((work) => work.work_id === job.work_id.toLowerCase());
+      primary = works.find((work) => work.work_id === job.work_id.toLowerCase() &&
+        work.category === (job.category === "military" ? "military" : "news"));
       if (!primary) await this.saveWork(job, route, { lease: job.lease });
       else if (primary.id === job.id && job.cover_path) {
         await this.restoreCover(job.id, this.jobDirectory(job.id), { lease: job.lease, size: job.cover_bytes });
       }
-      this.onReceived?.(this.credentials.account().owner, primary?.id ?? job.id, job.id);
+      this.onReceived?.(this.credentials.account().owner, primary?.id ?? job.id, job.id, job.category);
     } catch (error) {
       await uploadState("failed", error.message).catch(() => {});
       throw error;
@@ -195,7 +197,7 @@ class KPOSWorks {
       const { works } = await this.catalog();
       const primary = works.find((entry) => entry.work_id === work.toLowerCase());
       if (primary) {
-        this.onReceived?.(this.credentials.account().owner, primary.id, null);
+        this.onReceived?.(this.credentials.account().owner, primary.id, null, primary.category);
         this.onAcknowledged?.();
         this.error = "";
         return { work_id: primary.work_id, title: primary.title, video_path: path.join(this.jobDirectory(primary.id), "video.mp4") };
@@ -210,8 +212,9 @@ class KPOSWorks {
       const revision = createHash("sha256").update(JSON.stringify([work, saved.title, etag])).digest("hex");
       const id = [revision.slice(0, 8), revision.slice(8, 12), revision.slice(12, 16),
         revision.slice(16, 20), revision.slice(20, 32)].join("-");
-      const result = await this.saveWork({ id, work_id: work, title: saved.title, video_bytes: saved.video_bytes }, route, { etag });
-      this.onReceived?.(this.credentials.account().owner, id, null);
+      const category = saved.category === "military" || saved.tag === "军事" ? "military" : "news";
+      const result = await this.saveWork({ id, work_id: work, title: saved.title, video_bytes: saved.video_bytes, category }, route, { etag });
+      this.onReceived?.(this.credentials.account().owner, id, null, category);
       this.onAcknowledged?.();
       this.error = "";
       return result;
@@ -242,6 +245,7 @@ class KPOSWorks {
       await fs.writeFile(path.join(scratch, "title.txt"), job.title, { mode: 0o600 });
       await fs.writeFile(path.join(scratch, "work.json"), JSON.stringify({
         work_id: job.work_id, title: job.title, video: "video.mp4", date: new Date().toISOString(),
+        category: job.category === "military" ? "military" : "news",
       }), { mode: 0o600 });
       await fs.rename(scratch, folder);
       return result;
@@ -303,13 +307,13 @@ class KPOSWorks {
   async receivedWork(id) {
     const folder = this.jobDirectory(id);
     if (!(await fs.lstat(folder)).isDirectory()) throw new Error("作品目录无效。");
-    const { title, video } = JSON.parse(await fs.readFile(path.join(folder, "work.json"), "utf8"));
+    const { title, video, category } = JSON.parse(await fs.readFile(path.join(folder, "work.json"), "utf8"));
     if (typeof title !== "string" || !title.trim() || video !== "video.mp4")
       throw new Error("已接收的作品资料无效。");
     const videoPath = path.join(folder, video);
     const file = await fs.lstat(videoPath);
     if (!file.isFile() || file.size < 1) throw new Error("找不到完整的本机成片。");
-    return { title, videoPath };
+    return { title, videoPath, ...(category === "military" ? { category } : {}) };
   }
 }
 

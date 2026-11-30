@@ -1,3 +1,4 @@
+const categoryOf = (category) => category === "military" ? "military" : "news";
 const sameTarget = (a, b) => a?.name === b?.name && a?.avatar === b?.avatar && a?.route === b?.route;
 const workRank = { scheduled: 4, saved: 3, uploading: 2, review: 2, queued: 1 };
 const reportIds = (id, job) => job.remoteIds || (job.reportToKpos ? [id] : []);
@@ -14,6 +15,16 @@ class WeChatChannelsUpload {
 
   group(owner) {
     return this.store.data.wechatChannelsUploads?.[owner] || { enabled: false, jobs: {} };
+  }
+
+  lane(group, category) {
+    return categoryOf(category) === "military" ? group.military || {} : group;
+  }
+
+  saveLane(owner, group, category, changes) {
+    this.save(owner, categoryOf(category) === "military"
+      ? { ...group, military: { ...this.lane(group, category), ...changes } }
+      : { ...group, ...changes });
   }
 
   enabled(group) {
@@ -56,14 +67,19 @@ class WeChatChannelsUpload {
         return [id, { state: "waitingForIdle" }];
       if (job.state === "uploading" && (this.active?.id !== id || this.active.owner !== owner))
         return [id, { state: "review", note: "上次上传中断，请先核对视频管理中的定时发表记录。" }];
-      if (job.state === "queued" && !sameTarget(job.target, group.target))
+      const lane = this.lane(group, job.category);
+      if (job.category === "military" && !this.enabled(lane) && job.state === "queued")
+        return [id, { state: "received", note: "等待绑定军事视频号" }];
+      if (job.state === "queued" && !sameTarget(job.target, lane.target))
         return [id, { state: "review", note: "视频号已更换，请确认目标后重新排队。" }];
       return [id, { state: job.state, note: job.note }];
     }));
     const enabled = this.enabled(group);
     const hasRejectedReport = [...this.rejectedReports.keys()].some((key) => key.startsWith(`${owner}\0`));
     const reportError = hasRejectedReport ? "KPOS 暂未接收定时发表状态，微响会自动重试。" : "";
-    return { enabled, name: group.target?.name, error: enabled ? group.error : "", reportError, jobs };
+    const military = this.lane(group, "military");
+    return { enabled, name: group.target?.name, error: enabled ? group.error : "", reportError, jobs,
+      military: { enabled: this.enabled(military), name: military.target?.name, error: military.error } };
   }
 
   async open() {
@@ -86,7 +102,7 @@ class WeChatChannelsUpload {
     }
   }
 
-  async enable(name) {
+  async enable(name, category = "news") {
     const owner = this.account();
     let login = this.loginWindow;
     if (!owner) throw new Error("请先连接泰国 KPOS。");
@@ -102,21 +118,23 @@ class WeChatChannelsUpload {
     const group = this.group(owner);
     const jobs = Object.fromEntries(Object.entries(group.jobs).map(([id, job]) => {
       const sameAccount = job.target?.name === target.name;
-      return [id, job.state === "queued" && (!job.target || sameAccount) ? { ...job, target } : job];
+      return [id, categoryOf(job.category) === categoryOf(category) && job.state === "queued" && (!job.target || sameAccount) ? { ...job, target } : job];
     }));
-    this.save(owner, { ...group, enabled: true, target, error: "", jobs });
+    this.saveLane(owner, { ...group, jobs }, category, { enabled: true, target, error: "" });
     login.window.destroy();
     this.loginWindow = null;
   }
 
-  disable() {
+  disable(category = "news") {
     const owner = this.account();
-    if (owner) this.save(owner, { ...this.group(owner), enabled: false, error: "" });
+    if (owner) this.saveLane(owner, this.group(owner), category, { enabled: false, error: "" });
   }
 
-  enqueue(owner, id, { manual = false, remoteId } = {}) {
+  enqueue(owner, id, { manual = false, remoteId, category } = {}) {
     const group = this.group(owner);
     const previous = group.jobs[id];
+    category = categoryOf(category ?? previous?.category);
+    const lane = this.lane(group, category);
     if (owner !== this.account()) return;
     const existingIds = previous ? reportIds(id, previous) : [];
     const addRemote = remoteId && !existingIds.includes(remoteId);
@@ -129,7 +147,7 @@ class WeChatChannelsUpload {
       ...group,
       jobs: {
         ...group.jobs,
-        [id]: { ...previous, state: "queued", note: "", target: this.enabled(group) ? group.target : null,
+        [id]: { ...previous, category, state: "queued", note: "", target: this.enabled(lane) ? lane.target : null,
           queuedAt: new Date().toISOString(), remoteIds },
       },
     });
@@ -137,25 +155,28 @@ class WeChatChannelsUpload {
 
   async queueExisting(id) {
     const owner = this.account();
-    if (!owner || !this.enabled(this.group(owner)))
-      throw new Error("请先启用桌面微信定时发表。");
+    if (!owner) throw new Error("请先连接泰国 KPOS。");
     const aliases = await this.workAliases();
     const primary = aliases.get(id) ?? id;
     const previous = this.group(owner).jobs[primary];
     if (["saved", "scheduled"].includes(previous?.state)) return;
-    await this.receivedWork(primary);
-    this.enqueue(owner, primary, { manual: true });
+    const work = await this.receivedWork(primary);
+    const category = categoryOf(work.category ?? previous?.category);
+    if (!this.enabled(this.lane(this.group(owner), category)))
+      throw new Error(category === "military" ? "请先绑定军事视频号。" : "请先启用桌面微信定时发表。");
+    this.enqueue(owner, primary, { manual: true, category });
   }
 
   uploadReport(owner, id, job, group) {
     if (job.state === "uploading" && (this.active?.id !== id || this.active.owner !== owner)) {
       return { state: "review", note: "上次上传中断，请核对视频管理中的定时发表记录。" };
     }
-    const enabled = this.enabled(group);
-    if (job.state === "queued" && (!enabled || group.error || !sameTarget(job.target, group.target))) {
+    const lane = this.lane(group, job.category);
+    const enabled = this.enabled(lane);
+    if (job.state === "queued" && (!enabled || lane.error || !sameTarget(job.target, lane.target))) {
       return { state: "paused", note: enabled
-        ? group.error || "视频号已更换，请确认目标后重新排队。"
-        : "微响的定时发表已关闭。" };
+        ? lane.error || "视频号已更换，请确认目标后重新排队。"
+        : job.category === "military" ? "等待绑定军事视频号。" : "微响的定时发表已关闭。" };
     }
     return { state: job.state, note: job.note || "" };
   }
@@ -213,17 +234,20 @@ class WeChatChannelsUpload {
     const owner = this.account();
     if (!owner || this.active || !this.canRun() || this.page.isAvailable?.() === false) return;
     let group = this.group(owner);
-    if (!this.enabled(group) || group.error || !Object.values(group.jobs).some(({ state }) => state === "queued")) return;
+    if (!Object.values(group.jobs).some(({ state }) => state === "queued")) return;
     const aliases = await this.workAliases();
     if (this.account() !== owner || this.active || !this.canRun() || this.page.isAvailable?.() === false) return;
     if (this.loginWindow?.owner === owner && !this.loginWindow.window.isDestroyed()) return;
     group = this.group(owner);
-    if (!this.enabled(group) || group.error) return;
     const next = Object.entries(group.jobs)
-      .filter(([id, job]) => (aliases.get(id) ?? id) === id && job.state === "queued" && sameTarget(job.target, group.target))
+      .filter(([id, job]) => {
+        const lane = this.lane(group, job.category);
+        return (aliases.get(id) ?? id) === id && job.state === "queued" && this.enabled(lane) &&
+          !lane.error && sameTarget(job.target, lane.target);
+      })
       .sort(([, a], [, b]) => a.queuedAt.localeCompare(b.queuedAt))[0];
     if (!next) return;
-    const [id, { target }] = next;
+    const [id, { target, category }] = next;
     this.active = { owner, id };
     let transferred = false;
     try {
@@ -235,7 +259,7 @@ class WeChatChannelsUpload {
         return;
       }
       const assertActive = () => {
-        const current = this.group(owner);
+        const current = this.lane(this.group(owner), category);
         if (this.account() !== owner || !this.enabled(current) ||
             !sameTarget(target, current.target) || !this.canRun())
           throw new Error("视频号定时发表已暂停。");
@@ -260,13 +284,12 @@ class WeChatChannelsUpload {
       if (transferred) {
         this.mark(owner, id, "review", error.message);
         const current = this.group(owner);
-        if (current.enabled) {
-          this.save(owner, {
-            ...current, error: "上一条作品需要核对。检查视频管理中的定时发表记录后，可确认账号并继续。",
-          });
+        if (this.enabled(this.lane(current, category))) {
+          this.saveLane(owner, current, category,
+            { error: "上一条作品需要核对。检查视频管理中的定时发表记录后，可确认账号并继续。" });
         }
-      } else if (owner === this.account() && this.group(owner).enabled && this.canRun()) {
-        this.save(owner, { ...this.group(owner), error: error.message });
+      } else if (owner === this.account() && this.enabled(this.lane(this.group(owner), category)) && this.canRun()) {
+        this.saveLane(owner, this.group(owner), category, { error: error.message });
       }
     } finally {
       this.active = null;

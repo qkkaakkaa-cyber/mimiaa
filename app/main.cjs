@@ -272,13 +272,13 @@ function register() {
     if (error) throw new Error("无法打开作品目录。");
   });
   safeIPC("kpos:channels-open", () => channelsUpload.open());
-  safeIPC("kpos:channels-enable", async (name) => {
-    await channelsUpload.enable(name);
+  safeIPC("kpos:channels-enable", async ({ name, category }) => {
+    await channelsUpload.enable(name, category);
     pollChannelsUpload();
     return kposStatus();
   });
-  safeIPC("kpos:channels-disable", () => {
-    channelsUpload.disable();
+  safeIPC("kpos:channels-disable", (category) => {
+    channelsUpload.disable(category);
     return kposStatus();
   });
   safeIPC("kpos:channels-queue", async (id) => {
@@ -499,7 +499,7 @@ app
     native.control.channelsIdleTime();
     kposWorks = new KPOSWorks({
       directory: path.join(store.dir, "kpos-works"),
-      onReceived: (owner, id, remoteId) => channelsUpload.enqueue(owner, id, { remoteId }),
+      onReceived: (owner, id, remoteId, category) => channelsUpload.enqueue(owner, id, { remoteId, category }),
       onAcknowledged: pollChannelsUpload,
       selectCanonical: (owner, works) => channelsUpload.selectCanonical(owner, works),
       credentials: {
