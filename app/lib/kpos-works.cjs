@@ -7,7 +7,6 @@ const { pipeline } = require("node:stream/promises");
 
 const BASE = "https://thais.com/kpos-th/api/mobile/v1";
 const UUID_PATTERN = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
-const COVER = "cover.jpg";
 
 class KPOSWorks {
   constructor({ directory, credentials, fetcher = fetch, onReceived, onAcknowledged, selectCanonical }) {
@@ -67,9 +66,7 @@ class KPOSWorks {
     const account = this.credentials.account();
     if (!account) return { account: null, jobs: [], error: this.error };
     const { works } = await this.catalog();
-    const jobs = await Promise.all(works.slice(0, 30).map(async ({ id, title, date, category }) => ({
-      id, title, date, category, hasCover: await this.hasCover(this.jobDirectory(id)),
-    })));
+    const jobs = works.slice(0, 30).map(({ id, title, date, category }) => ({ id, title, date, category }));
     return { account, jobs, error: this.error, receiving: this.running, lastCheckedAt: this.lastCheckedAt };
   }
 
@@ -143,20 +140,12 @@ class KPOSWorks {
     const uploadState = (state, note = "") => this.request(`/weixiang/jobs/${job.id}/result`, {
       lease: job.lease, body: { state, note },
     });
-    const coverRoute = `/weixiang/jobs/${job.id}/cover`;
     let primary;
     try {
-      if (job.cover_path !== undefined && (job.cover_path !== coverRoute ||
-          !Number.isSafeInteger(job.cover_bytes) || job.cover_bytes < 1)) {
-        throw new Error("作品封面下载指令无效。");
-      }
       const { works } = await this.catalog();
       primary = works.find((work) => work.work_id === job.work_id.toLowerCase() &&
         work.category === (job.category === "military" ? "military" : "news"));
       if (!primary) await this.saveWork(job, route, { lease: job.lease });
-      else if (primary.id === job.id && job.cover_path) {
-        await this.restoreCover(job.id, this.jobDirectory(job.id), { lease: job.lease, size: job.cover_bytes });
-      }
       this.onReceived?.(this.credentials.account().owner, primary?.id ?? job.id, job.id, job.category);
     } catch (error) {
       await uploadState("failed", error.message).catch(() => {});
@@ -189,8 +178,9 @@ class KPOSWorks {
     if (this.running) throw new Error("正接收另一条作品，请稍后重试。");
     const work = instruction?.work_id;
     if (typeof work !== "string" || !UUID_PATTERN.test(work)) throw new Error("交接指令缺少有效的作品编号。");
-    const route = `/works/${work}/video`;
-    if (instruction.video_url !== BASE + route) throw new Error("交接指令必须指向泰国 KPOS 的这条作品。");
+    const route = `/works/${work}/weixiang-video`;
+    if (instruction.video_url !== BASE + `/works/${work}/video` && instruction.video_url !== BASE + route)
+      throw new Error("交接指令必须指向泰国 KPOS 的这条作品。");
     this.accountDirectory();
     this.running = true;
     try {
@@ -204,16 +194,24 @@ class KPOSWorks {
       }
       const saved = await this.request(`/works/${work}`);
       if (saved.id !== work || !saved.can_share) throw new Error("当前 KPOS 账号无法导出这条作品。");
-      const meta = await this.request(route, { method: "HEAD", asset: true });
+      const deadline = Date.now() + 120_000;
+      let meta;
+      do {
+        meta = await this.request(route, { method: "HEAD", asset: true });
+        if (meta.status !== 202) break;
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+      } while (Date.now() < deadline);
+      if (meta.status === 202) throw new Error("合成视频仍在准备，可稍后重新导入。");
       const etag = meta.headers.get("ETag");
-      if (!etag || Number(meta.headers.get("Content-Length")) !== saved.video_bytes) {
+      const bytes = Number(meta.headers.get("Content-Length"));
+      if (!etag || !Number.isSafeInteger(bytes) || bytes < 1) {
         throw new Error("作品版本刚更新，请重新读取交接指令。");
       }
       const revision = createHash("sha256").update(JSON.stringify([work, saved.title, etag])).digest("hex");
       const id = [revision.slice(0, 8), revision.slice(8, 12), revision.slice(12, 16),
         revision.slice(16, 20), revision.slice(20, 32)].join("-");
       const category = saved.category === "military" || saved.tag === "军事" ? "military" : "news";
-      const result = await this.saveWork({ id, work_id: work, title: saved.title, video_bytes: saved.video_bytes, category }, route, { etag });
+      const result = await this.saveWork({ id, work_id: work, title: saved.title, video_bytes: bytes, category }, route, { etag });
       this.onReceived?.(this.credentials.account().owner, id, null, category);
       this.onAcknowledged?.();
       this.error = "";
@@ -237,11 +235,7 @@ class KPOSWorks {
     const scratch = await fs.mkdtemp(path.join(path.dirname(folder), ".import-"));
     try {
       await this.getAsset(route, path.join(scratch, "video.mp4"),
-        { lease, etag, size: job.video_bytes, mediaType: "video/mp4" });
-      if (job.cover_path) {
-        await this.getAsset(job.cover_path, path.join(scratch, COVER),
-          { lease, size: job.cover_bytes, mediaType: "image/jpeg" });
-      }
+        { lease, etag, size: job.video_bytes });
       await fs.writeFile(path.join(scratch, "title.txt"), job.title, { mode: 0o600 });
       await fs.writeFile(path.join(scratch, "work.json"), JSON.stringify({
         work_id: job.work_id, title: job.title, video: "video.mp4", date: new Date().toISOString(),
@@ -254,20 +248,19 @@ class KPOSWorks {
     }
   }
 
-  async getAsset(route, file, { lease, etag, size, mediaType }) {
-    const isCover = mediaType === "image/jpeg";
+  async getAsset(route, file, { lease, etag, size }) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const response = await this.request(route, { lease, asset: true, timeout: isCover ? 10_000 : undefined });
+        const response = await this.request(route, { lease, asset: true });
         const length = Number(response.headers.get("Content-Length"));
-        if (!response.body || response.headers.get("Content-Type") !== mediaType ||
+        if (!response.body || response.headers.get("Content-Type") !== "video/mp4" ||
             !Number.isSafeInteger(length) || length < 1 || size !== undefined && length !== size ||
             etag && response.headers.get("ETag") !== etag) {
           await response.body?.cancel();
           throw Object.assign(new Error("收到的素材与保存作品版本不一致。"), { status: 409 });
         }
         await pipeline(Readable.fromWeb(response.body), createWriteStream(file, { flags: "wx", mode: 0o600 }));
-        if ((await fs.stat(file)).size !== length) throw new Error(isCover ? "封面下载中断。" : "视频下载中断。");
+        if ((await fs.stat(file)).size !== length) throw new Error("视频下载中断。");
         return;
       } catch (error) {
         await fs.rm(file, { force: true });
@@ -276,31 +269,9 @@ class KPOSWorks {
     }
   }
 
-  async hasCover(folder) {
-    const cover = await fs.lstat(path.join(folder, COVER)).catch(() => null);
-    return !!(cover?.isFile() && cover.size);
-  }
-
-  async restoreCover(id, folder, { lease, size } = {}) {
-    if (await this.hasCover(folder)) return;
-    const scratch = await fs.mkdtemp(path.join(folder, ".cover-"));
-    try {
-      const cover = path.join(scratch, COVER);
-      await this.getAsset(`/weixiang/jobs/${id}/cover`, cover, { lease, size, mediaType: "image/jpeg" });
-      await fs.rename(cover, path.join(folder, COVER));
-    } finally {
-      await fs.rm(scratch, { force: true, recursive: true });
-    }
-  }
-
   async receivedFolder(id) {
     const folder = this.jobDirectory(id);
     await fs.access(path.join(folder, "work.json"));
-    if ((await fs.lstat(folder)).isDirectory()) {
-      await this.restoreCover(id, folder).catch((error) => {
-        if (![404, 409].includes(error.status)) this.error = "封面暂时无法补取，可以重新打开素材重试。";
-      });
-    }
     return folder;
   }
 
