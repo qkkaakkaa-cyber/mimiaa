@@ -50,10 +50,11 @@ macOS 上的独立侧边助手。聊天继续在原生微信里，微响提供�
 
 ## 数据与接口
 
-小红书发布器确认作品已公开后，可在对应 KPOS 交接目录写入
-`xiaohongshu-result.json`，包含 `platform: "xiaohongshu"`、
-`state: "published"` 和 `permalink`（小红书作品链接）。微响下次查收时同步到 KPOS。
-也可在微响的对应作品下粘贴已公开的链接。草稿、排队和审核中的回执不会登记为已发布。
+KPOS 交接资料 `work.json` 包含 `title` 和 `publication_code`。标题照常用于发布，
+编号只供回执关联。小红书确认发布成功后，在同一交接目录写入 `xiaohongshu-result.txt`，
+文件内容只放原样的 `publication_code`。微响下次查收时回传编号，网络失败会重试。
+也可调用泰国 KPOS 的 `POST /weixiang/jobs/{publication_code}/publications`，
+沿用狗子助手的登录授权，正文留空即可。排队、草稿、审核中和失败时都不要写回执。
 
 业务资料、相关聊天文字和本机会话记忆在生成方案时发送到已配置的模型接口。普通截图与 OCR 在本地处理；保留的高级视觉布局接口仅在显式调用时发送窗口截图，主流程不调用。测试连接只发送固定请求。密钥使用 Electron safeStorage / macOS 钥匙串加密保存在本机；源码和安装包不内置账号密钥。一次性接口复用通过本机来源文件读取，在加密保存成功后移除导入引用文件。
 

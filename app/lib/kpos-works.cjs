@@ -8,6 +8,21 @@ const { pipeline } = require("node:stream/promises");
 const BASE = "https://thais.com/kpos-th/api/mobile/v1";
 const UUID_PATTERN = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
+function publicationCode(id, work) {
+  if (work.category === "military") return undefined;
+  if (work.publication_code === id) return id;
+  // Earlier queue deliveries already used the outbox ID as the directory name.
+  if (!work.publication_code && UUID_PATTERN.test(work.work_id || "") && work.work_id.toLowerCase() !== id)
+    return id;
+  return undefined;
+}
+
+async function smallReceipt(file) {
+  const info = await fs.lstat(file).catch(() => null);
+  if (!info?.isFile() || info.size > 4096) return "";
+  return (await fs.readFile(file, "utf8")).trim();
+}
+
 class KPOSWorks {
   constructor({ directory, credentials, fetcher = fetch, onReceived, onAcknowledged, selectCanonical }) {
     this.directory = directory;
@@ -66,10 +81,10 @@ class KPOSWorks {
     const account = this.credentials.account();
     if (!account) return { account: null, jobs: [], error: this.error };
     const { works } = await this.catalog();
-    const jobs = await Promise.all(works.slice(0, 30).map(async ({ id, title, date, category }) => {
+    const jobs = await Promise.all(works.slice(0, 30).map(async ({ id, title, date, category, publicationCode }) => {
       const receipt = await fs.readFile(path.join(this.jobDirectory(id), "xiaohongshu-published.json"), "utf8")
         .then(JSON.parse).catch(() => null);
-      return { id, title, date, category, xiaohongshuPublished: Boolean(receipt?.at) };
+      return { id, title, date, category, publicationCode, xiaohongshuPublished: Boolean(receipt?.at) };
     }));
     return { account, jobs, error: this.error, receiving: this.running, lastCheckedAt: this.lastCheckedAt };
   }
@@ -90,7 +105,8 @@ class KPOSWorks {
         const workId = UUID_PATTERN.test(job.work_id || "") ? job.work_id.toLowerCase() : id;
         const key = (job.category === "military" ? "military:" : "news:") + workId;
         const group = copies.get(key) || [];
-        group.push({ id, work_id: workId, title: job.title, date: job.date, category: job.category === "military" ? "military" : "news" });
+        group.push({ id, work_id: workId, title: job.title, date: job.date,
+          category: job.category === "military" ? "military" : "news", publicationCode: publicationCode(id, job) });
         copies.set(key, group);
       } catch { /* An incomplete local copy is not a draft. */ }
     }
@@ -167,23 +183,14 @@ class KPOSWorks {
     return this.request(`/weixiang/jobs/${id}/upload-status`, { body: status });
   }
 
-  async reportXiaohongshuPublication(id, permalink) {
+  async reportXiaohongshuPublication(id, code) {
     const folder = await this.receivedFolder(id);
-    let url;
-    try {
-      url = new URL(String(permalink || "").trim());
-    } catch {
-      throw new Error("请粘贴已公开的小红书作品链接。");
+    const info = JSON.parse(await fs.readFile(path.join(folder, "work.json"), "utf8"));
+    const expected = publicationCode(id, info);
+    if (!expected || typeof code !== "string" || code.trim().toLowerCase() !== expected) {
+      throw new Error("小红书回执编号和这条交接作品不匹配。");
     }
-    const note = /^\/(?:explore|discovery\/item)\/([a-f\d]{24})\/?$/i.exec(url.pathname);
-    if (url.protocol !== "https:" || !["xiaohongshu.com", "www.xiaohongshu.com"].includes(url.host) ||
-        url.username || url.password || !note) {
-      throw new Error("请粘贴已公开的小红书作品链接。");
-    }
-    const receipt = await this.request(`/weixiang/jobs/${id}/publications`, { body: {
-      platform: "xiaohongshu", state: "published",
-      permalink: `https://www.xiaohongshu.com/explore/${note[1].toLowerCase()}`,
-    } });
+    const receipt = await this.request(`/weixiang/jobs/${expected}/publications`, { method: "POST" });
     await fs.writeFile(path.join(folder, "xiaohongshu-published.json"), JSON.stringify(receipt), { mode: 0o600 });
     return receipt;
   }
@@ -191,17 +198,18 @@ class KPOSWorks {
   async syncXiaohongshuPublications() {
     let failure;
     const { works } = await this.catalog();
-    for (const { id, category } of works) {
-      if (category === "military") continue;
+    for (const { id, publicationCode } of works) {
+      if (!publicationCode) continue;
       const folder = this.jobDirectory(id);
       if (await fs.stat(path.join(folder, "xiaohongshu-published.json")).catch(() => null)) continue;
-      const result = path.join(folder, "xiaohongshu-result.json");
-      const info = await fs.lstat(result).catch(() => null);
-      if (!info?.isFile() || info.size > 4096) continue;
-      const evidence = await fs.readFile(result, "utf8").then(JSON.parse).catch(() => null);
-      if (evidence?.platform !== "xiaohongshu" || evidence.state !== "published") continue;
       try {
-        await this.reportXiaohongshuPublication(id, evidence.permalink);
+        let code = await smallReceipt(path.join(folder, "xiaohongshu-result.txt"));
+        if (!code) {
+          const evidence = await smallReceipt(path.join(folder, "xiaohongshu-result.json")).then(JSON.parse).catch(() => null);
+          if (evidence?.platform !== "xiaohongshu" || evidence.state !== "published") continue;
+          code = evidence.publication_code ?? publicationCode;
+        }
+        await this.reportXiaohongshuPublication(id, code);
       } catch (error) {
         failure ||= error.message;
       }
@@ -287,6 +295,7 @@ class KPOSWorks {
       await fs.writeFile(path.join(scratch, "work.json"), JSON.stringify({
         work_id: job.work_id, title: job.title, video: "video.mp4", date: new Date().toISOString(),
         category: job.category === "military" ? "military" : "news",
+        publication_code: lease ? publicationCode(job.id, job) : undefined,
       }), { mode: 0o600 });
       await fs.rename(scratch, folder);
       return result;
@@ -325,13 +334,15 @@ class KPOSWorks {
   async receivedWork(id) {
     const folder = this.jobDirectory(id);
     if (!(await fs.lstat(folder)).isDirectory()) throw new Error("作品目录无效。");
-    const { title, video, category } = JSON.parse(await fs.readFile(path.join(folder, "work.json"), "utf8"));
+    const info = JSON.parse(await fs.readFile(path.join(folder, "work.json"), "utf8"));
+    const { title, video, category } = info;
     if (typeof title !== "string" || !title.trim() || video !== "video.mp4")
       throw new Error("已接收的作品资料无效。");
     const videoPath = path.join(folder, video);
     const file = await fs.lstat(videoPath);
     if (!file.isFile() || file.size < 1) throw new Error("找不到完整的本机成片。");
-    return { title, videoPath, ...(category === "military" ? { category } : {}) };
+    return { title, videoPath, publicationCode: publicationCode(id, info),
+      ...(category === "military" ? { category } : {}) };
   }
 }
 
