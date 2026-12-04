@@ -110,6 +110,41 @@ test("最近查收只记录服务器成功响应，登录失效会单独提示",
   assert.match(status.error, /登录已失效/);
 });
 
+test("只回传正式发布的小红书回执，连接超时后重试同一交接任务", async (t) => {
+  const id = "e92a72db-4313-45f6-9da0-694fefccf286";
+  const publicLink = "https://www.xiaohongshu.com/explore/674fcc875b862e0001177fcb";
+  let reports = 0;
+  const { instance } = await setup(t, async (url, options) => {
+    if (url === base + "/weixiang/jobs/claim") return Response.json({ job: null });
+    assert.equal(url, base + `/weixiang/jobs/${id}/publications`);
+    assert.deepEqual(JSON.parse(options.body), {
+      platform: "xiaohongshu", state: "published", permalink: publicLink,
+    });
+    return ++reports === 1 ? Response.json({ error: "暂时超时" }, { status: 503 })
+      : Response.json({ at: new Date().toISOString() });
+  });
+  const folder = instance.jobDirectory(id);
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "work.json"), JSON.stringify({
+    work_id: work, title: savedTitle, date: new Date().toISOString(),
+  }));
+  const receipt = path.join(folder, "xiaohongshu-result.json");
+  await fs.writeFile(receipt, JSON.stringify({ platform: "xiaohongshu", state: "review", permalink: publicLink }));
+  await instance.poll();
+  assert.equal(reports, 0);
+
+  await fs.writeFile(receipt, JSON.stringify({
+    platform: "xiaohongshu", state: "published", permalink: publicLink + "?xsec_token=discard",
+  }));
+  await instance.poll();
+  assert.match((await instance.status()).error, /暂时超时/);
+  assert.equal((await instance.status()).jobs[0].xiaohongshuPublished, false);
+  await instance.poll();
+  assert.equal((await instance.status()).jobs[0].xiaohongshuPublished, true);
+  await instance.poll();
+  assert.equal(reports, 2);
+});
+
 test("自动交接只接收成片，读取本机目录也不请求独立封面", async (t) => {
   const id = "e92a72db-4313-45f6-9da0-01e8b275e7be";
   const jobRoute = "/weixiang/jobs/" + id;

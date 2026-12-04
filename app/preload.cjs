@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld("huixiang", {
   kposImport: () => invoke("kpos:import"),
   kposDisconnect: () => invoke("kpos:disconnect"),
   kposOpen: (id) => invoke("kpos:open", id),
+  kposXiaohongshuPublished: (id, permalink) => invoke("kpos:xiaohongshu-published", { id, permalink }),
   kposChannelsOpen: () => invoke("kpos:channels-open"),
   kposChannelsEnable: (name, category) => invoke("kpos:channels-enable", { name, category }),
   kposChannelsDisable: (category) => invoke("kpos:channels-disable", category),

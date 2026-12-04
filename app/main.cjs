@@ -271,6 +271,10 @@ function register() {
     const error = await shell.openPath(await kposWorks.receivedFolder(id));
     if (error) throw new Error("无法打开作品目录。");
   });
+  safeIPC("kpos:xiaohongshu-published", async ({ id, permalink }) => {
+    await kposWorks.reportXiaohongshuPublication(id, permalink);
+    return kposStatus();
+  });
   safeIPC("kpos:channels-open", () => channelsUpload.open());
   safeIPC("kpos:channels-enable", async ({ name, category }) => {
     await channelsUpload.enable(name, category);

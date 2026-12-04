@@ -66,7 +66,11 @@ class KPOSWorks {
     const account = this.credentials.account();
     if (!account) return { account: null, jobs: [], error: this.error };
     const { works } = await this.catalog();
-    const jobs = works.slice(0, 30).map(({ id, title, date, category }) => ({ id, title, date, category }));
+    const jobs = await Promise.all(works.slice(0, 30).map(async ({ id, title, date, category }) => {
+      const receipt = await fs.readFile(path.join(this.jobDirectory(id), "xiaohongshu-published.json"), "utf8")
+        .then(JSON.parse).catch(() => null);
+      return { id, title, date, category, xiaohongshuPublished: Boolean(receipt?.at) };
+    }));
     return { account, jobs, error: this.error, receiving: this.running, lastCheckedAt: this.lastCheckedAt };
   }
 
@@ -117,10 +121,11 @@ class KPOSWorks {
     if (!this.credentials.account() || this.running || !canReceive()) return;
     this.running = true;
     try {
+      const publicationError = await this.syncXiaohongshuPublications();
       const received = new Set();
       while (canReceive()) {
         const { job } = await this.request("/weixiang/jobs/claim", { body: { categories: ["news", "military"] } });
-        this.error = "";
+        this.error = publicationError || "";
         this.lastCheckedAt = new Date().toISOString();
         if (!job || received.has(job.id)) return;
         await this.receive(job);
@@ -160,6 +165,48 @@ class KPOSWorks {
       throw new Error("KPOS 交接账号已变更。");
     }
     return this.request(`/weixiang/jobs/${id}/upload-status`, { body: status });
+  }
+
+  async reportXiaohongshuPublication(id, permalink) {
+    const folder = await this.receivedFolder(id);
+    let url;
+    try {
+      url = new URL(String(permalink || "").trim());
+    } catch {
+      throw new Error("请粘贴已公开的小红书作品链接。");
+    }
+    const note = /^\/(?:explore|discovery\/item)\/([a-f\d]{24})\/?$/i.exec(url.pathname);
+    if (url.protocol !== "https:" || !["xiaohongshu.com", "www.xiaohongshu.com"].includes(url.host) ||
+        url.username || url.password || !note) {
+      throw new Error("请粘贴已公开的小红书作品链接。");
+    }
+    const receipt = await this.request(`/weixiang/jobs/${id}/publications`, { body: {
+      platform: "xiaohongshu", state: "published",
+      permalink: `https://www.xiaohongshu.com/explore/${note[1].toLowerCase()}`,
+    } });
+    await fs.writeFile(path.join(folder, "xiaohongshu-published.json"), JSON.stringify(receipt), { mode: 0o600 });
+    return receipt;
+  }
+
+  async syncXiaohongshuPublications() {
+    let failure;
+    const { works } = await this.catalog();
+    for (const { id, category } of works) {
+      if (category === "military") continue;
+      const folder = this.jobDirectory(id);
+      if (await fs.stat(path.join(folder, "xiaohongshu-published.json")).catch(() => null)) continue;
+      const result = path.join(folder, "xiaohongshu-result.json");
+      const info = await fs.lstat(result).catch(() => null);
+      if (!info?.isFile() || info.size > 4096) continue;
+      const evidence = await fs.readFile(result, "utf8").then(JSON.parse).catch(() => null);
+      if (evidence?.platform !== "xiaohongshu" || evidence.state !== "published") continue;
+      try {
+        await this.reportXiaohongshuPublication(id, evidence.permalink);
+      } catch (error) {
+        failure ||= error.message;
+      }
+    }
+    return failure;
   }
 
   async importFile(file) {

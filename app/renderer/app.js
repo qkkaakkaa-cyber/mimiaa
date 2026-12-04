@@ -291,6 +291,12 @@
           ${canQueue ? `<button class="e-button e-small" data-channels-queue="${esc(job.id)}" data-upload-state="${state}">${state === "received" ? "安排定时发表" : "重新排队"}</button>` : ""}
           <button class="e-button e-small" data-kpos-work="${esc(job.id)}">打开素材</button>
         </div>
+        ${job.category === "military" ? "" : job.xiaohongshuPublished
+          ? '<small class="e-tag e-green">小红书已发布</small>'
+          : `<details><summary>同步小红书发布回执</summary>
+               <label class="e-field">已公开的作品链接<input type="url" maxlength="2048" data-xhs-link></label>
+               <button class="e-button e-small" data-xhs-published="${esc(job.id)}">同步到 KPOS</button>
+             </details>`}
       </article>`;
     }).join("");
     const lastCheck = kpos.lastCheckedAt
@@ -640,6 +646,14 @@
       action(async () => {
         try { await api.kposOpen(b.dataset.kposWork); }
         finally { kpos = await api.kposStatus(); render(); }
+      });
+      return;
+    }
+    if (b.dataset.xhsPublished) {
+      const permalink = b.closest("details").querySelector("[data-xhs-link]").value.trim();
+      action(async () => {
+        kpos = await api.kposXiaohongshuPublished(b.dataset.xhsPublished, permalink);
+        render();
       });
       return;
     }
